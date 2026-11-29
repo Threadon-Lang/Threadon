@@ -413,8 +413,8 @@ def test_cast_with_finite_checks_and_bool_targets():
 
 def test_debug_float_to_unsigned_integer_cast():
     llvm = cast("%u", "Float32", "UInt16", debug=True)
-    assert "%u_fmax = sitofp i64 65535 to float" in llvm
-    assert "%u_toobig = fcmp ogt float %src, %u_fmax" in llvm
+    assert "%u_fmax = fadd float 0.0, 0x40F0000000000000" in llvm
+    assert "%u_toobig = fcmp oge float %src, %u_fmax" in llvm
     assert "%u_toosmall = fcmp olt float %src, 0.0" in llvm
     assert has_msg(llvm, "Error: Float-to-integer overflow\n")
     assert "%u = fptoui float %src to i16" in llvm
@@ -697,11 +697,11 @@ def test_empty_template_concat_and_unknown_field():
     assert "; unknown struct field x" in llvm
 
 
-def test_list_print_rejects_union_elements():
-    with pytest.raises(
-        Exception, match="list print: unsupported element type 'Union\\[Int32\\|Float32\\]'"
-    ):
-        emit([ins("call", "print", v("%l", "List[Union[Int32|Float32]]"))])
+def test_list_print_with_union_elements_uses_union_str_helper():
+    llvm = emit([ins("call", "print", v("%l", "List[Union[Int32|Float32]]"))])
+    assert "__threadon_list_str_" in llvm
+    assert "__threadon_union_str_" in llvm
+    assert "unsupported element type" not in llvm
 
 
 def test_size_and_align_helper_edges():

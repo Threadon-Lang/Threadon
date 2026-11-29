@@ -687,6 +687,63 @@ class SSABuilder:
         return value
 
 
+    @staticmethod
+    def _prepare_union_stores(block, val, target_type, source_type):
+        """Box ``val`` into ``target_type`` before storing it in a container.
+
+        The union instruction is inserted after any instructions already in
+        ``block`` but before its terminator, and the returned SSA value has
+        ``target_type``.
+        """
+        if source_type == target_type:
+            return val
+        if (
+            is_union_type(target_type)
+            and is_union_type(source_type)
+            and set(union_members(source_type)).issubset(
+                union_members(target_type)
+            )
+        ):
+            converted = self.new_temp(target_type)
+            block.add_instr(
+                IRInstr(
+                    "union_retag",
+                    [target_type, val],
+                    result=converted,
+                )
+            )
+            return converted
+        if is_union_type(source_type) and is_union_type(target_type):
+            if set(union_members(source_type)).issubset(
+                union_members(target_type)
+            ):
+                return val
+        if not is_union_type(target_type) or source_type not in union_members(target_type):
+            return val
+        converted = self.new_temp(target_type)
+        block.add_instr(
+            IRInstr(
+                "union_init",
+                [target_type, source_type, val],
+                result=converted,
+            )
+        )
+        return converted
+
+    @staticmethod
+    def _dict_types(dict_type):
+        """Return ``(key_type, value_type)`` for a ``Dict[...]`` type string."""
+        inner = dict_type[5:-1]
+        depth = 0
+        for i, ch in enumerate(inner):
+            if ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+            elif ch == ',' and depth == 0:
+                return inner[:i].strip(), inner[i + 1:].strip()
+        return inner.strip(), "Unknown"
+
     def _emit_stmt_list(self, stmts):
 
         for stmt in stmts:
@@ -1642,6 +1699,14 @@ class SSABuilder:
             idx = self.emit_expr(
                 target.index
             )
+
+            if isinstance(base.type, str) and base.type.startswith("Dict["):
+                key_type, value_type = self._dict_types(base.type)
+                idx = self._wrap_union(idx, key_type)
+                value = self._wrap_union(value, value_type)
+            elif isinstance(base.type, str) and base.type.startswith("List["):
+                value_type = base.type[5:-1]
+                value = self._wrap_union(value, value_type)
 
             new = self.new_temp(
                 base.type
@@ -3051,9 +3116,19 @@ class SSABuilder:
             for a in expr.args
         ]
 
+
         if is_mutator:
             params = None
             ret_type = expr.ret_type or "Unknown"
+            if (
+                isinstance(obj_type, str)
+                and obj_type.startswith("List[")
+                and expr.method in ("append", "insert", "remove")
+                and args
+            ):
+                elem_type = obj_type[5:-1]
+                if is_union_type(elem_type):
+                    args[-1] = self._wrap_union(args[-1], elem_type)
         else:
             args = self._fill_default_args(
                 expr.func_name,
@@ -3512,6 +3587,9 @@ class SSABuilder:
             else:
                 elem_type = "Unknown"
 
+            if is_union_type(elem_type):
+                elems = [self._wrap_union(e, elem_type) for e in elems]
+
             v = self.new_temp(
                 f"List[{elem_type}]"
             )
@@ -3560,6 +3638,17 @@ class SSABuilder:
             else:
                 key_type = "Unknown"
                 val_type = "Unknown"
+
+            if is_union_type(key_type):
+                keys_vals[:len(expr.keys)] = [
+                    self._wrap_union(k, key_type)
+                    for k in keys_vals[:len(expr.keys)]
+                ]
+            if is_union_type(val_type):
+                keys_vals[len(expr.keys):] = [
+                    self._wrap_union(v, val_type)
+                    for v in keys_vals[len(expr.keys):]
+                ]
 
             v = self.new_temp(
                 f"Dict[{key_type},{val_type}]"
@@ -3617,9 +3706,12 @@ class SSABuilder:
                         comma_idx = ci
                         break
                 if comma_idx is not None:
+                    key_type = inner[:comma_idx].strip()
                     val_type = inner[comma_idx + 1:].strip()
                 else:
+                    key_type = inner.strip()
                     val_type = "Unknown"
+                idx = self._wrap_union(idx, key_type)
                 v = self.new_temp(val_type)
                 self.current_block.add_instr(
                     IRInstr(

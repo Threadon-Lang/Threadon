@@ -245,7 +245,7 @@ def test_detect_type_cast_expr():
     p.scopes[-1].update({"n": "Int32", "s": "String", "u": "Union[Int32|Bool]"})
     p.struct_defs["Point"] = [VarDecl("x", "Int32", None)]
     assert p.detect_expr_type(CastExpr("Float64", var("n"))) == "Float64"
-    error(p.detect_expr_type, CastExpr("Int32", var("u")))
+    assert p.detect_expr_type(CastExpr("Int32", var("u"))) == "Int32"
     error(p.detect_expr_type, CastExpr("Int32", var("Point")))
     error(p.detect_expr_type, CastExpr("Unknown", var("s")))
 

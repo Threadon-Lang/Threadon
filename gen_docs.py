@@ -2436,7 +2436,8 @@ native calls do not accept keywords or spreads. See
 <code>name = expression</code>; augmented forms are
 <code>+= -= *= /= %= //=</code>. Numeric and string types convert only through
 an explicit cast, written <code>TYPE(value)</code>. A cast source must be a
-number, <code>String</code> or <code>Bool</code>; a union cannot be cast.</p>
+number, <code>String</code>, <code>Bool</code>, or a union whose members are all
+castable to the target. A union cast converts the active member at runtime.</p>
 <p>Signed integer ranges are <code>-2^(w-1)</code> to <code>2^(w-1)-1</code>,
 unsigned ranges are <code>0</code> to <code>2^w-1</code>. Out-of-range literals
 are compile errors even without <code>--debug</code>; runtime overflow checks
@@ -2444,7 +2445,10 @@ are described on the <a href="runtime.html">Runtime checks</a> page.</p>
 <p>A union variable accepts any listed member. Assigning a concrete value
 narrows the variable to that type in the current scope; branches and loops
 reset it to the declared union. There is no <code>is Int</code> test &mdash;
-narrowing is assignment-based. See <a href="unions.html">Unions</a>.</p>
+narrowing is assignment-based. Explicit unions and type groups such as
+ <code>Int</code> may be used as <code>List</code> element types and as
+ <code>Dict</code> key or value types; a group expands to its concrete union.
+ See <a href="unions.html">Unions</a>.</p>
 ''' + pre('''def main() -> Int32
     a: Int | Float = 5
     b: Int32 = a
@@ -3059,6 +3063,83 @@ def patch_existing():
 '''
         if 'id="performance-results"' not in text and marker in text:
             lim.write_text(text.replace(marker, extra + marker, 1))
+
+    unions = DOCS / "unions.html"
+    if unions.exists():
+        text = patch_read(unions)
+        marker = '<p class="pagenav">'
+        extra = '''<section id="collections">
+  <h2>Unions in collections</h2>
+  <p>An explicit union type can be the element type of a <code>List</code> or the key/value type of a <code>Dict</code>. Type groups such as <code>Int</code> work as well: they expand to their concrete union. Concrete values are boxed automatically, so one collection can hold different members of the union.</p>
+<pre><code>def main() -> Int32
+    xs: List[String | Int] = [1, "2", 3]
+    d: Dict[String, Float] = {"a": 2.5, "b": 1.0}
+    print(xs)
+    print(d)
+    return 0</code></pre>
+  <div class="out">[1, 2, 3]
+{a: 2.500000, b: 1.000000}</div>
+  <p>A group only contains its listed types, so <code>List[Int]</code> accepts integers but not floats. Use <code>Int | Float</code> if you need both.</p>
+</section>
+
+'''
+        if 'id="collections"' not in text and marker in text:
+            unions.write_text(text.replace(marker, extra + marker, 1))
+
+    casts = DOCS / "casts.html"
+    text = patch_read(casts)
+    text = text.replace(
+        "<p>The value you convert must be a number, a bool, or a string. Casting a struct is a compile error.</p>",
+        "<p>The value you convert must be a number, a bool, a string, or a union whose members are all made from those types. Casting a struct is a compile error.</p>",
+    )
+    union_casts = '''<section id="union-casts">
+  <h2>Casting unions</h2>
+  <p>A cast on a union converts whichever member is active at runtime. Every member must be castable to the target type; a union containing a struct is rejected at compile time.</p>
+<pre><code><span class="tok-kw">def</span> <span class="tok-fn">main</span>() -&gt; <span class="tok-type">Int32</span>
+    x: <span class="tok-type">Int</span> | <span class="tok-type">Float</span> = <span class="tok-num">7</span>
+    print(<span class="tok-type">Int32</span>(x))
+    x = <span class="tok-num">2.5</span>
+    print(<span class="tok-type">Int32</span>(x))
+    print(<span class="tok-type">String</span>(x))
+    <span class="tok-kw">return</span> <span class="tok-num">0</span></code></pre>
+  <div class="out">7
+2
+2.500000</div>
+  <p>The cast does not narrow <code>x</code>; it produces a new value of the target type.</p>
+</section>
+
+'''
+    if 'id="union-casts"' not in text:
+        marker = '<p class="pagenav">'
+        if marker in text:
+            text = text.replace(marker, union_casts + marker, 1)
+    patch_write(casts, text)
+
+    unions = DOCS / "unions.html"
+    text = patch_read(unions)
+    text = text.replace(
+        "<li><strong>You can't cast a union.</strong> Writing <code>Int64(a)</code> when <code>a</code> is <code>Int | Float</code> won't work. Narrow it to a specific type first.</li>",
+        "<li><strong>You can't assign a union to a concrete variable without narrowing or a cast.</strong> If <code>a</code> is <code>Int | Float</code> and you haven't narrowed it, writing <code>b: Int32 = a</code> is a compile error. Use <code>b: Int32 = Int32(a)</code> when you want a runtime conversion.</li>",
+    )
+    casting_note = '''<section id="casting">
+  <h2>Casting a union</h2>
+  <p>An explicit cast such as <code>Int32(a)</code> is allowed on a union when every member can be cast to the target. The compiler switches on the active tag and converts that member at runtime; see <a href="casts.html#union-casts">Casts</a>.</p>
+</section>
+
+'''
+    if 'id="casting"' not in text:
+        marker = '<p class="pagenav">'
+        if marker in text:
+            text = text.replace(marker, casting_note + marker, 1)
+    patch_write(unions, text)
+
+    lim = DOCS / "limits.html"
+    text = patch_read(lim)
+    text = text.replace(
+        "<li><strong>Unions are restrictive by design.</strong> You can't assign a union to a concrete variable without narrowing, you can't cast a union, and narrowing resets across branches and loops. The full list is on the <a href=\"unions.html#limits\">Unions</a> page.</li>",
+        "<li><strong>Unions are restrictive by design.</strong> You can't assign a union to a concrete variable without narrowing or an explicit cast, union casts require every member to be castable to the target, and narrowing resets across branches and loops. The full list is on the <a href=\"unions.html#limits\">Unions</a> page.</li>",
+    )
+    patch_write(lim, text)
 
 
 def patch_style():

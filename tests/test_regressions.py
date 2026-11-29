@@ -22,6 +22,7 @@ from compiler.threadon.to_high_ir import (
     IRBlock,
     IRFunction,
     IRInstr,
+    IRModule,
     SSAValue,
     SSABuilder,
 )
@@ -359,3 +360,491 @@ def test_ci_runs_pytest_from_the_checkout_and_preflights_llvm():
     assert "command -v lli" in workflow
     pyproject = (ROOT / "pyproject.toml").read_text()
     assert 'pythonpath = ["."]' in pyproject
+
+
+# --- unions inside collections ----------------------------------------------
+
+UNION_SOURCE = """\
+def main() -> Int32:
+    xs: List[Int32 | Float32] = [5, 2.5, 7]
+    d: Dict[String, Int32 | Float32] = {"a": 5, "b": 2.5}
+    print(xs)
+    print(d)
+    return 0
+"""
+
+
+def test_union_collection_types_are_registered_and_sized():
+    ir = compile_ir(UNION_SOURCE)
+    assert ir.count("%union") >= 2
+    assert "__threadon_union_str_" in ir
+    c = LLVMIRCompiler()
+    c.compile(IRModule())
+    c._register_nested_unions("List[Union[Int32|Float32]]")
+    size, align = c._size_and_align(c.to_llvm_type("List[Union[Int32|Float32]]"))
+    assert size > 0 and align > 0
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_union_collections_print_their_concrete_values():
+    from compile_test import run_llvm
+
+    result = run_llvm(compile_ir(UNION_SOURCE))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "[5, 2.500000, 7]\n{a: 5, b: 2.500000}\n"
+
+
+UNION_MUTATIONS = [
+    (
+        "append",
+        """\
+def main() -> Int32:
+    xs: List[Int32 | Float32] = []
+    xs.append(5)
+    xs.append(2.5)
+    print(xs)
+    return 0
+""",
+        "[5, 2.500000]\n",
+    ),
+    (
+        "insert",
+        """\
+def main() -> Int32:
+    xs: List[Int32 | Float32] = [1, 2.5]
+    xs.insert(1, 9)
+    print(xs)
+    return 0
+""",
+        "[1, 9, 2.500000]\n",
+    ),
+    (
+        "index_assign",
+        """\
+def main() -> Int32:
+    xs: List[Int32 | Float32] = [1, 2.5]
+    xs[0] = 8
+    print(xs)
+    print(xs[0])
+    return 0
+""",
+        "[8, 2.500000]\n8\n",
+    ),
+    (
+        "union_key",
+        """\
+def main() -> Int32:
+    d: Dict[Int32 | Float32, String] = {}
+    d[5] = "five"
+    d[2.5] = "twohalf"
+    print(d)
+    print(d[5])
+    return 0
+""",
+        "{5: five, 2.500000: twohalf}\nfive\n",
+    ),
+    (
+        "union_key_and_value",
+        """\
+def main() -> Int32:
+    d: Dict[Int32 | Float32, Int32 | Float32] = {}
+    d[5] = 2.5
+    d[2.5] = 7
+    print(d)
+    return 0
+""",
+        "{5: 2.500000, 2.500000: 7}\n",
+    ),
+    (
+        "retag",
+        """\
+def main() -> Int32:
+    a: Int32 | Float32 = 5
+    b: Int32 | Float32 | String = a
+    print(b)
+    return 0
+""",
+        "5\n",
+    ),
+    (
+        "group_list",
+        """\
+def main() -> Int32:
+    xs: List[String | Int] = [1, "2", 3]
+    print(xs)
+    print(xs[1])
+    return 0
+""",
+        "[1, 2, 3]\n2\n",
+    ),
+    (
+        "group_list_append",
+        """\
+def main() -> Int32:
+    xs: List[Int] = []
+    xs.append(7)
+    xs.append(2)
+    print(xs)
+    return 0
+""",
+        "[7, 2]\n",
+    ),
+    (
+        "group_dict_value",
+        """\
+def main() -> Int32:
+    d: Dict[String, Float] = {"a": 2.5, "b": 1.0}
+    print(d)
+    return 0
+""",
+        "{a: 2.500000, b: 1.000000}\n",
+    ),
+    (
+        "group_dict_key",
+        """\
+def main() -> Int32:
+    d: Dict[Int, String] = {}
+    d[5] = "five"
+    d[2] = "two"
+    print(d)
+    print(d[5])
+    return 0
+""",
+        "{5: five, 2: two}\nfive\n",
+    ),
+    (
+        "group_dict_both",
+        """\
+def main() -> Int32:
+    d: Dict[Int, Float] = {}
+    d[5] = 2.5
+    print(d)
+    return 0
+""",
+        "{5: 2.500000}\n",
+    ),
+]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize("name,source,expected", UNION_MUTATIONS, ids=[c[0] for c in UNION_MUTATIONS])
+def test_union_collection_operations(name, source, expected):
+    from compile_test import run_llvm
+
+    result = run_llvm(compile_ir(source))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
+
+
+def test_concrete_boxes_into_union_container_elements():
+    ir = compile_ir(UNION_SOURCE)
+    assert "insertvalue %union" in ir
+    assert "call i8* @__threadon_union_str_" in ir
+
+
+def test_parser_allows_explicit_unions_in_containers():
+    ast = Parser().parse(
+        """\
+def main() -> Int32:
+    xs: List[Int32 | Float32] = []
+    d: Dict[String, Int32 | Float32] = {}
+    return 0
+"""
+    )
+    decls = [node for node in ast[0].body if type(node).__name__ == "VarDecl"]
+    assert [d.var_type for d in decls] == [
+        "List[Union[Float32|Int32]]",
+        "Dict[String,Union[Float32|Int32]]",
+    ]
+
+
+@pytest.mark.parametrize(
+    "declaration,expected",
+    [
+        (
+            "xs: List[Int] = []",
+            "List[Union[Int16|Int256|Int32|Int64|Int8|UInt16|UInt256|UInt32|UInt64|UInt8]]",
+        ),
+        (
+            "d: Dict[Int, Int32] = {}",
+            "Dict[Union[Int16|Int256|Int32|Int64|Int8|UInt16|UInt256|UInt32|UInt64|UInt8],Int32]",
+        ),
+        (
+            "d: Dict[String, Int] = {}",
+            "Dict[String,Union[Int16|Int256|Int32|Int64|Int8|UInt16|UInt256|UInt32|UInt64|UInt8]]",
+        ),
+    ],
+)
+def test_parser_expands_type_groups_in_containers(declaration, expected):
+    ast = Parser().parse(f"def main() -> Int32:\n    {declaration}\n    return 0\n")
+    decl = ast[0].body[0]
+    assert decl.var_type == expected
+
+
+# --- casting union values ---------------------------------------------------
+
+UNION_CASTS = [
+    (
+        "to_int",
+        """\
+def as_int(x: Int | Float) -> Int32:
+    return Int32(x)
+
+def main() -> Int32
+    print(as_int(3.75))
+    print(as_int(7))
+    return 0
+""",
+        "3\n7\n",
+    ),
+    (
+        "to_float",
+        """\
+def as_float(x: Int | Float) -> Float64:
+    return Float64(x)
+
+def main() -> Int32
+    print(as_float(7))
+    return 0
+""",
+        "7.000000\n",
+    ),
+    (
+        "to_string",
+        """\
+def as_str(x: Int | Float) -> String:
+    return String(x)
+
+def main() -> Int32
+    print(as_str(7))
+    print(as_str(2.5))
+    return 0
+""",
+        "7\n2.500000\n",
+    ),
+    (
+        "to_bool",
+        """\
+def as_bool(x: Int | Float) -> Bool:
+    return Bool(x)
+
+def main() -> Int32
+    print(as_bool(1))
+    print(as_bool(0))
+    return 0
+""",
+        "True\nFalse\n",
+    ),
+    (
+        "string_member",
+        """\
+def as_int(x: String | Int32) -> Int32:
+    return Int32(x)
+
+def main() -> Int32
+    print(as_int("42"))
+    print(as_int(7))
+    return 0
+""",
+        "42\n7\n",
+    ),
+    (
+        "bool_member",
+        """\
+def as_string(x: Bool | Int32) -> String:
+    return String(x)
+
+def main() -> Int32
+    print(as_string(True))
+    print(as_string(7))
+    return 0
+""",
+        "true\n7\n",
+    ),
+    (
+        "string_and_bool_members",
+        """\
+def as_bool(x: String | Bool) -> Bool:
+    return Bool(x)
+
+def main() -> Int32
+    print(as_bool("false"))
+    print(as_bool(True))
+    return 0
+""",
+        "False\nTrue\n",
+    ),
+    (
+        "number_group_to_int256",
+        """\
+def as_big(x: Number) -> Int256:
+    return Int256(x)
+
+def main() -> Int32
+    print(as_big(3))
+    print(as_big(2.5))
+    return 0
+""",
+        "3\n2\n",
+    ),
+    (
+        "number_group_to_string",
+        """\
+def as_string(x: Number) -> String:
+    return String(x)
+
+def main() -> Int32
+    print(as_string(3))
+    print(as_string(2.5))
+    return 0
+""",
+        "3\n2.500000\n",
+    ),
+]
+
+
+def test_union_cast_emits_runtime_switch_and_phi():
+    source = """\
+def as_int(x: Int | Float) -> Int32:
+    return Int32(x)
+
+def main() -> Int32
+    print(as_int(7))
+    return 0
+"""
+    ir = compile_ir(source)
+    assert "switch i8" in ir
+    assert "= phi i32" in ir
+    assert "Cannot cast" not in ir
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "name,source,expected", UNION_CASTS, ids=[c[0] for c in UNION_CASTS]
+)
+def test_union_cast_converts_the_active_member(name, source, expected):
+    from compile_test import run_llvm
+
+    result = run_llvm(compile_ir(source))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
+
+
+def test_parser_allows_union_casts_to_supported_targets():
+    p = Parser()
+    p.scopes[-1]["u"] = "Union[Int32|Float32]"
+    from compiler.threadon.nodes import CastExpr, VarExpr
+
+    assert p.detect_expr_type(CastExpr("Int32", VarExpr("u"))) == "Int32"
+    assert p.detect_expr_type(CastExpr("String", VarExpr("u"))) == "String"
+
+
+def test_parser_rejects_union_cast_with_unsupported_member():
+    p = Parser()
+    p.scopes[-1]["u"] = "Union[Int32|Point]"
+    p.struct_defs["Point"] = [("x", "Int32")]
+    p.original_lines = [""]
+    p.current_line_number = 1
+    from compiler.threadon.nodes import CastExpr, VarExpr
+
+    with pytest.raises(SystemExit, match="Cannot cast type"):
+        p.detect_expr_type(CastExpr("Int32", VarExpr("u")))
+
+
+def test_union_string_cast_uses_heap_buffer():
+    source = """\
+def as_str(x: Int | Float) -> String:
+    return String(x)
+
+def main() -> Int32
+    print(as_str(7))
+    return 0
+"""
+    ir = compile_ir(source)
+    assert "__threadon_gc_alloc(i64 4096" in ir
+    assert "call i32 (i8*, i64, i8*, ...) @snprintf" in ir
+
+
+DEBUG_WIDE_CASTS = [
+    (
+        "uint64",
+        """\
+def f(x: Float64) -> UInt64:
+    return UInt64(x)
+
+def main() -> Int32
+    print(f(2.5))
+    return 0
+""",
+        "2\n",
+    ),
+    (
+        "int256",
+        """\
+def f(x: Float32) -> Int256:
+    return Int256(x)
+
+def main() -> Int32
+    print(f(2.5))
+    return 0
+""",
+        "2\n",
+    ),
+    (
+        "union_number_int256",
+        """\
+def f(x: Number) -> Int256:
+    return Int256(x)
+
+def main() -> Int32
+    print(f(3))
+    print(f(2.5))
+    return 0
+""",
+        "3\n2\n",
+    ),
+]
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "name,source,expected", DEBUG_WIDE_CASTS, ids=[c[0] for c in DEBUG_WIDE_CASTS]
+)
+def test_debug_float_to_wide_integer_cast_accepts_in_range_values(
+    name, source, expected
+):
+    from compile_test import run_llvm
+
+    result = run_llvm(compile_ir(source, debug_mode=True))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "target,value",
+    [
+        ("UInt64", "1.8446744073709552e19"),
+        ("Int256", "1e100"),
+        ("Int64", "9.223372036854776e18"),
+    ],
+)
+def test_debug_float_to_wide_integer_cast_rejects_overflow(target, value):
+    from compile_test import run_llvm
+
+    source = f"""\
+def f(x: Float64) -> {target}:
+    return {target}(x)
+
+def main() -> Int32
+    print(f({value}))
+    return 0
+"""
+    result = run_llvm(compile_ir(source, debug_mode=True))
+    assert result.returncode != 0
+    assert "Float-to-integer overflow" in result.stderr

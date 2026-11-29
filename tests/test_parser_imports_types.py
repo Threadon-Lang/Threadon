@@ -246,15 +246,18 @@ def test_parse_type_atom_list_and_dict():
         tok(L, "List"), tok(LB), tok(TokenType.TYPE, "Int32"), tok(RB), tok(RB),
     ], "test") == ("Dict[String,List[Int32]]", 9)
     assert p._parse_type_atom([tok(TokenType.TYPE, "Bool")], "test") == ("Bool", 1)
+    assert p._parse_type_atom([
+        tok(L, "List"), tok(LB), tok(TokenType.TYPE, "Int"), tok(RB),
+    ], "test") == (
+        "List[Union[Int16|Int256|Int32|Int64|Int8|UInt16|UInt256|UInt32|UInt64|UInt8]]",
+        4,
+    )
 
 
 @pytest.mark.parametrize("tokens,expected", [
     ([tok(TokenType.IDENT, "List")], "Expected '[' after 'List' in type"),
     ([tok(TokenType.IDENT, "List"), tok(TokenType.LBRACKET),
       tok(TokenType.TYPE, "Int32")], "Unmatched '[' in type"),
-    ([tok(TokenType.IDENT, "List"), tok(TokenType.LBRACKET),
-      tok(TokenType.TYPE, "Builtin"), tok(TokenType.RBRACKET)],
-     "List element type cannot be a type group or union"),
     ([tok(TokenType.IDENT, "Dict")], "Expected '[' after 'Dict' in type"),
     ([tok(TokenType.IDENT, "Dict"), tok(TokenType.LBRACKET),
       tok(TokenType.TYPE, "Int32")], "Unmatched '[' in type"),

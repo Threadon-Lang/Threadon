@@ -849,13 +849,11 @@ class Parser:
                 self.give_error("Unmatched '[' in type")
 
             elem_type, _ = self.parse_type_from_tokens(
-                tokens[start + 2:end], ctx, 0, allow_union=False
+                tokens[start + 2:end], ctx, 0, allow_union=True
             )
-            if elem_type is not None and (
-                is_group(elem_type) or is_union_type(elem_type)
-            ):
+            if elem_type is not None and is_group(elem_type):
                 self.give_error(
-                    f"List element type cannot be a type group or union in {ctx}"
+                    f"List element type cannot be a type group in {ctx}"
                 )
             return f"List[{elem_type}]", end + 1
 
@@ -891,11 +889,19 @@ class Parser:
                 self.give_error("Dict type requires two type parameters: Dict[K, V]")
 
             key_type, _ = self.parse_type_from_tokens(
-                inner_tokens[:comma_idx], ctx, 0, allow_union=False
+                inner_tokens[:comma_idx], ctx, 0, allow_union=True
             )
             val_type, _ = self.parse_type_from_tokens(
-                inner_tokens[comma_idx + 1:], ctx, 0, allow_union=False
+                inner_tokens[comma_idx + 1:], ctx, 0, allow_union=True
             )
+            if is_group(key_type):
+                self.give_error(
+                    f"Dict key type cannot be a type group in {ctx}"
+                )
+            if is_group(val_type):
+                self.give_error(
+                    f"Dict value type cannot be a type group in {ctx}"
+                )
             return f"Dict[{key_type},{val_type}]", end + 1
 
         if tok.type == TokenType.TYPE:
@@ -1702,7 +1708,11 @@ class Parser:
             if not self._is_valid_type(target_type):
                 self.give_error(f"Unknown type '{target_type}'")
             if value_type != target_type:
-                if not self._try_adapt_literal(value, value_type, target_type):
+                if self._check_assign(
+                    value, value_type, target_type, "List element"
+                ):
+                    pass
+                elif not self._try_adapt_literal(value, value_type, target_type):
                     self.give_error(
                         f"List element expects type {target_type}, got {value_type}"
                     )
@@ -2920,6 +2930,57 @@ class Parser:
 
         return bool_ops(tokens)
 
+    def _coerce_union_container_literal(self, expr, container_type):
+        """Annotate a container literal whose declared element type is a union.
+
+        The individual elements keep their concrete types (the SSA builder
+        boxes them); only the container itself gets the declared union type.
+        """
+        if not isinstance(container_type, str):
+            return
+        if (
+            type(expr).__name__ == "ListLiteralExpr"
+            and container_type.startswith("List[")
+        ):
+            elem_type = container_type[5:-1]
+            if not is_union_type(elem_type):
+                return
+            for elem in expr.elements:
+                et = self.detect_expr_type(elem)
+                if et != elem_type and not self._check_assign(
+                    elem, et, elem_type, "List element"
+                ):
+                    self.give_error(
+                        f"List element expects type {elem_type}, got {et}"
+                    )
+            expr.type = container_type
+        elif (
+            type(expr).__name__ == "DictLiteralExpr"
+            and container_type.startswith("Dict[")
+        ):
+            kv = self._dict_parse_inner(container_type)
+            if kv is None:
+                return
+            key_type, val_type = kv
+            if not is_union_type(key_type) and not is_union_type(val_type):
+                return
+            for key, value in zip(expr.keys, expr.values):
+                kt = self.detect_expr_type(key)
+                if kt != key_type and not self._check_assign(
+                    key, kt, key_type, "Dict key"
+                ):
+                    self.give_error(
+                        f"Dict key expects type {key_type}, got {kt}"
+                    )
+                vt = self.detect_expr_type(value)
+                if vt != val_type and not self._check_assign(
+                    value, vt, val_type, "Dict value"
+                ):
+                    self.give_error(
+                        f"Dict value expects type {val_type}, got {vt}"
+                    )
+            expr.type = container_type
+
     def _coerce_empty_container(self, expr, container_type):
         name = type(expr).__name__
         if name == "ListLiteralExpr" and not expr.elements:
@@ -3113,9 +3174,12 @@ class Parser:
                     key_expected = None
                     val_type = bracket_content.strip()
                 if index_type != key_expected:
-                    self.give_error(
-                        f"Dict index must be {key_expected}, got {index_type}"
-                    )
+                    if not self._check_assign(
+                        expr.index, index_type, key_expected, "Dict index"
+                    ):
+                        self.give_error(
+                            f"Dict index must be {key_expected}, got {index_type}"
+                        )
                 return val_type
             if isinstance(obj_type, str) and obj_type == "String":
                 if index_type not in ALL_INT_TYPES:
@@ -3372,12 +3436,16 @@ class Parser:
             inner_type = self.detect_expr_type(expr.expr)
             numeric_or_str = NUMERIC_TYPES + ("String", "Bool")
             if is_union_type(inner_type):
-                self.give_error(f"Cannot cast type '{inner_type}' to '{expr.target_type}'")
-            if inner_type not in numeric_or_str:
+                if not all(m in numeric_or_str for m in union_members(inner_type)):
+                    self.give_error(
+                        f"Cannot cast type '{inner_type}' to '{expr.target_type}'"
+                    )
+            elif inner_type not in numeric_or_str:
                 self.give_error(f"Cannot cast type '{inner_type}' to '{expr.target_type}'")
             if expr.target_type not in NUMERIC_TYPES + ("Bool", "String"):
                 self.give_error(f"Unknown cast target type '{expr.target_type}'")
-            self._try_adapt_literal(expr.expr, inner_type, expr.target_type)
+            if not is_union_type(inner_type):
+                self._try_adapt_literal(expr.expr, inner_type, expr.target_type)
             return expr.target_type
         if t == "MethodCallExpr":
             obj_type = self.detect_expr_type(expr.obj)
@@ -3680,6 +3748,8 @@ class Parser:
         else:
             expr = self.parse_expr(expr_tokens)
 
+        self._coerce_union_container_literal(expr, var_type)
+
         detected = self.detect_expr_type(expr)
 
         if detected != var_type:
@@ -3700,6 +3770,8 @@ class Parser:
                     pass
                 else:
                     self.give_error(f"Variable '{name}' expects type {var_type}, got {detected}")
+        if detected != var_type and var_type.startswith(("List[", "Dict[")):
+            self._coerce_empty_container(expr, var_type)
         if isinstance(expr, RefExpr) and isinstance(expr.inner, VarExpr):
             self.aliases[name] = expr.inner.name
 
@@ -3923,6 +3995,15 @@ class Parser:
             if type(node).__name__ != "ListLiteralExpr":
                 return False
             dst_elem = want_type[5:-1]
+            if is_union_type(dst_elem):
+                for elem in node.elements:
+                    et = self.detect_expr_type(elem)
+                    if et != dst_elem and not self._check_assign(
+                        elem, et, dst_elem, "List element"
+                    ):
+                        return False
+                node.type = want_type
+                return True
             for elem in node.elements:
                 elem_type = self.detect_expr_type(elem)
                 if elem_type == dst_elem:
@@ -3945,6 +4026,20 @@ class Parser:
                 return False
             wk_key, wk_val = wk
             dk_key, dk_val = dk
+            if is_union_type(wk_key) or is_union_type(wk_val):
+                for i in range(len(node.keys)):
+                    kt = self.detect_expr_type(node.keys[i])
+                    if kt != wk_key and not self._check_assign(
+                        node.keys[i], kt, wk_key, "Dict key"
+                    ):
+                        return False
+                    vt = self.detect_expr_type(node.values[i])
+                    if vt != wk_val and not self._check_assign(
+                        node.values[i], vt, wk_val, "Dict value"
+                    ):
+                        return False
+                node.type = want_type
+                return True
             for i in range(len(node.keys)):
                 kt = self.detect_expr_type(node.keys[i])
                 if kt != wk_key:
