@@ -209,12 +209,21 @@ class Lexer:
         while self.current_char is not None and self.current_char != '"':
             if self.current_char == "\\":
                 self.advance()
+                if self.current_char is None:
+                    raise SyntaxError(
+                        f"Unterminated string literal at line {start_line}, "
+                        f"col {start_col}"
+                    )
                 escapes = {"n": "\n", "t": "\t", '"': '"'}
                 result += escapes.get(self.current_char, self.current_char)
             else:
                 result += self.current_char
             self.advance()
 
+        if self.current_char is None:
+            raise SyntaxError(
+                f"Unterminated string literal at line {start_line}, col {start_col}"
+            )
         self.advance()
         return Token(TokenType.STRING, result, start_line, start_col)
 

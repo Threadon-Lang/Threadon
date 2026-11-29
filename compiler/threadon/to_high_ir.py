@@ -3490,6 +3490,24 @@ class SSABuilder:
                         self.emit_expr(default)
                     )
 
+                # Aggregate arguments are passed by value.  Keep a separate
+                # reference for the callee so its mutations trigger COW
+                # instead of changing the caller's backing buffer.
+                owned_args = []
+                for a in args:
+                    if (
+                        isinstance(a, SSAValue)
+                        and (a.type.startswith("List[") or a.type.startswith("Dict["))
+                    ):
+                        copied = self.new_temp(a.type)
+                        self.current_block.add_instr(
+                            IRInstr("ref_copy", [a], result=copied)
+                        )
+                        owned_args.append(copied)
+                    else:
+                        owned_args.append(a)
+                args = owned_args
+
                 args = [
                     self._wrap_union(a, params[i][1])
                     for i, a in enumerate(args)

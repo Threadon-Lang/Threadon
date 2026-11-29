@@ -745,6 +745,16 @@ class MissingReturnChecker:
                 if then_ret and all(elif_rets) and else_ret:
                     return True
 
+            if t == "WhileStmt":
+                condition = stmt.condition
+                is_true = (
+                    type(condition).__name__ == "LiteralExpr"
+                    and str(getattr(condition.value, "value", condition.value)).lower()
+                    == "true"
+                )
+                if is_true and self.block_returns(stmt.body):
+                    return True
+
             if t == "ThreadNode":
                 continue
 

@@ -2433,6 +2433,14 @@ class Parser:
                 if not self.all_paths_return(body):
                     return False
             return self.all_paths_return(last.body) and self.all_paths_return(last.else_body)
+        if t == "WhileStmt":
+            condition = last.condition
+            is_true = (
+                type(condition).__name__ == "LiteralExpr"
+                and str(getattr(condition.value, "value", condition.value)).lower()
+                == "true"
+            )
+            return is_true and self.all_paths_return(last.body)
         return False
 
 
@@ -2966,16 +2974,12 @@ class Parser:
                 return
             for key, value in zip(expr.keys, expr.values):
                 kt = self.detect_expr_type(key)
-                if kt != key_type and not self._check_assign(
-                    key, kt, key_type, "Dict key"
-                ):
+                if not self._adapt_container_part(key, kt, key_type, "Dict key"):
                     self.give_error(
                         f"Dict key expects type {key_type}, got {kt}"
                     )
                 vt = self.detect_expr_type(value)
-                if vt != val_type and not self._check_assign(
-                    value, vt, val_type, "Dict value"
-                ):
+                if not self._adapt_container_part(value, vt, val_type, "Dict value"):
                     self.give_error(
                         f"Dict value expects type {val_type}, got {vt}"
                     )
@@ -3023,6 +3027,12 @@ class Parser:
                 )
             list_expr = ListLiteralExpr(extra)
             list_expr.type = var_spec[1]
+            if not self._try_adapt_literal(
+                list_expr, "List[Unknown]", var_spec[1]
+            ):
+                self.give_error(
+                    f"{label} variadic argument expects type {var_spec[1][5:-1]}"
+                )
             positional = positional[:fixed_count]
 
         slots = [None] * fixed_count
@@ -3152,7 +3162,7 @@ class Parser:
             obj_type = self.detect_expr_type(expr.obj)
             index_type = self.detect_expr_type(expr.index)
             if isinstance(obj_type, str) and obj_type.startswith("List["):
-                if index_type not in ALL_INT_TYPES:
+                if not self._is_integer_type(index_type):
                     self.give_error(f"List index must be an integer, got {index_type}")
                 return obj_type[5:-1]
             if isinstance(obj_type, str) and obj_type.startswith("Dict["):
@@ -3176,13 +3186,15 @@ class Parser:
                 if index_type != key_expected:
                     if not self._check_assign(
                         expr.index, index_type, key_expected, "Dict index"
+                    ) and not self._try_adapt_literal(
+                        expr.index, index_type, key_expected
                     ):
                         self.give_error(
                             f"Dict index must be {key_expected}, got {index_type}"
                         )
                 return val_type
             if isinstance(obj_type, str) and obj_type == "String":
-                if index_type not in ALL_INT_TYPES:
+                if not self._is_integer_type(index_type):
                     self.give_error(f"String index must be an integer, got {index_type}")
                 return "String"
             self.give_error(f"'{obj_type}' is not indexable")
@@ -3190,11 +3202,11 @@ class Parser:
             obj_type = self.detect_expr_type(expr.obj)
             if expr.start is not None:
                 start_type = self.detect_expr_type(expr.start)
-                if start_type not in ALL_INT_TYPES:
+                if not self._is_integer_type(start_type):
                     self.give_error(f"Slice start must be an integer, got {start_type}")
             if expr.end is not None:
                 end_type = self.detect_expr_type(expr.end)
-                if end_type not in ALL_INT_TYPES:
+                if not self._is_integer_type(end_type):
                     self.give_error(f"Slice end must be an integer, got {end_type}")
             if isinstance(obj_type, str) and obj_type.startswith("List["):
                 return obj_type
@@ -3294,6 +3306,15 @@ class Parser:
                     self.give_error(
                         f"Builtin '{func_name}' does not accept keyword or spread arguments"
                     )
+                params = BUILTIN_SIGS[func_name][0]
+                for arg, (_, param_type) in zip(expr.args, params):
+                    if param_type in ("poly", "poly*"):
+                        continue
+                    arg_type = self.detect_expr_type(arg)
+                    if arg_type != param_type and not self._check_assign(
+                        arg, arg_type, param_type, f"Builtin '{func_name}' argument"
+                    ):
+                        self._try_adapt_literal(arg, arg_type, param_type)
                 arg_types = [self.detect_expr_type(a) for a in expr.args]
                 try:
                     return builtin_return_type(
@@ -3816,7 +3837,7 @@ class Parser:
                     f"Method 'insert' expects 2 arguments, got {len(expr.args)}"
                 )
             index_type = self.detect_expr_type(expr.args[0])
-            if index_type not in ALL_INT_TYPES:
+            if not self._is_integer_type(index_type):
                 self.give_error(
                     f"Method 'insert' index must be an integer, got {index_type}"
                 )
@@ -3833,6 +3854,14 @@ class Parser:
                         )
         expr.func_name = method
         expr.ret_type = list_type
+
+    def _is_integer_type(self, value_type):
+        """True for a concrete integer or a union made only of integers."""
+        if value_type in ALL_INT_TYPES:
+            return True
+        return is_union_type(value_type) and all(
+            member in ALL_INT_TYPES for member in union_members(value_type)
+        )
 
     def _check_assign(self, expr, value_type, target_type, what):
         """Strict compile-time check when assigning ``value_type`` to a
@@ -3859,6 +3888,16 @@ class Parser:
                 f"{what} expects type {target_type}, got {value_type}"
             )
         return False
+
+    def _adapt_container_part(self, expr, value_type, target_type, what):
+        """Check or adapt one dict key/value, including non-union siblings."""
+        if value_type == target_type:
+            return True
+        if self._check_assign(expr, value_type, target_type, what):
+            return True
+        if is_union_type(target_type):
+            return False
+        return self._try_adapt_literal(expr, value_type, target_type)
 
     def _is_const_expr(self, e):
         t = type(e).__name__
@@ -4029,12 +4068,12 @@ class Parser:
             if is_union_type(wk_key) or is_union_type(wk_val):
                 for i in range(len(node.keys)):
                     kt = self.detect_expr_type(node.keys[i])
-                    if kt != wk_key and not self._check_assign(
+                    if not self._adapt_container_part(
                         node.keys[i], kt, wk_key, "Dict key"
                     ):
                         return False
                     vt = self.detect_expr_type(node.values[i])
-                    if vt != wk_val and not self._check_assign(
+                    if not self._adapt_container_part(
                         node.values[i], vt, wk_val, "Dict value"
                     ):
                         return False
