@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from . import project
 from .compiler import compile_file
 from .errors import report_error, tool_error
-from .importer import Importer
+from .importer import Importer, native_link_flags
 from .test_harness import find_test_functions
 
 def _python_includes():
@@ -191,6 +191,7 @@ def build_native_shared_libs(modules, output_dir):
         is_python = tc.name == "python"
         includes = _python_includes() if is_python else []
         link_extra = _python_link_flags() if is_python else []
+        link_extra = link_extra + native_link_flags(mod.links)
         sources = [str(mod.native_source)] + [str(s) for s in (mod.extra_sources or [])]
         result = _run_tool(
             [tc.compiler, *tc.shared_args, *includes, *flags,
@@ -255,8 +256,7 @@ def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
         for mod in native:
                     if mod.toolchain is None:
                         tool_error(f"module '{mod.name}' has no registered toolchain")
-                    for lib in mod.links or []:
-                        link_flags.append(f"-l{lib}")
+                    link_flags.extend(native_link_flags(mod.links))
                     if mod.native_source is None or not mod.native_source.is_file():
                         tool_error(f"native module '{mod.name}' has no source file")
                     tc = mod.toolchain
@@ -265,7 +265,8 @@ def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
                     mod_obj = td / f"{mod.name}.{tc.object_ext}"
                     flags = mod.flags or []
                     includes = _python_includes() if tc.name == "python" else []
-                    link_extra = _python_link_flags() if tc.name == "python" else []
+                    if tc.name == "python":
+                        link_extra.extend(_python_link_flags())
                     sources = [str(mod.native_source)] + [
                         str(extra) for extra in (mod.extra_sources or [])
                     ]
@@ -402,6 +403,7 @@ def run_one_test_file(path, include_paths, inline_threshold, debug_mode, flag_in
             debug_mode=debug_mode,
             flag_inf=flag_inf,
             test_filter=test_filter,
+            force_test_harness=True,
         )
     except BaseException as e:
         return None, "", f"{type(e).__name__}: {e}"
@@ -595,6 +597,12 @@ def _project_main(argv):
     args = _project_command_parser(command).parse_args(argv[1:])
 
     try:
+        if command == "run" and (args.output or args.exe):
+            flag = "--output" if args.output else "--exe"
+            raise project.ProjectError(
+                f"{flag} is only valid for 'threadon build', not 'threadon run'"
+            )
+
         if command == "init":
             # ``init NAME`` creates ./NAME so that the documented
             # ``python -m threadon init myapp && cd myapp`` flow works.
@@ -759,6 +767,14 @@ def main(argv=None):
     )
     
     args = parser.parse_args(argv)
+
+    if args.run and args.exe:
+        report_error(
+            "--run and --exe cannot be combined: use --run to execute "
+            "or --exe to build a native executable",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         config = project.load_project(Path.cwd(), required=False)

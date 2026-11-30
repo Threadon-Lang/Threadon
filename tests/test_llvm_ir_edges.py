@@ -363,7 +363,10 @@ def test_string_to_integer_cast_range_and_width_choices():
     assert "%_u_toobig = icmp ugt i64 %u_tmp, 255" in llvm
     assert has_msg(llvm, "Error: Integer overflow in string conversion (value out of range for UInt8)\n")
     assert "%l = add i64 %l_tmp, 0" in llvm
-    assert "%w = sext i64 %w_tmp to i256" in llvm
+    assert "%w_parsed = call {i256, i1} @__threadon_parse_i256(i8* %s)" in llvm
+    assert "%w_valid = extractvalue {i256, i1} %w_parsed, 1" in llvm
+    assert "%w = add i256 %w_tmp, 0" in llvm
+    assert "define {i256, i1} @__threadon_parse_i256" in llvm
     assert "%t = getelementptr i8, i8* %s, i32 0" in llvm
     assert "declare i64 @strtol" in llvm
     assert "declare i64 @strtoull" in llvm
@@ -378,12 +381,16 @@ def test_i256_to_string_cast_and_unsupported_string_source():
             ins("cast", v("%flag", "Bool"), "String", result=v("%bs", "String")),
         ]
     )
-    assert "%s = call i8* @__threadon_to_string_i256(i256 %a, i8* %s_ptr)" in llvm
-    assert "%t = call i8* @__threadon_to_string_u256(i256 %b, i8* %t_ptr)" in llvm
+    assert "%s_buf = call i8* @__threadon_gc_alloc(i64 256, i64 0)" in llvm
+    assert "%s = call i8* @__threadon_to_string_i256(i256 %a, i8* %s_buf)" in llvm
+    assert "%t_buf = call i8* @__threadon_gc_alloc(i64 256, i64 0)" in llvm
+    assert "%t = call i8* @__threadon_to_string_u256(i256 %b, i8* %t_buf)" in llvm
     assert "define i8* @__threadon_to_string_i256" in llvm
     assert "define i8* @__threadon_to_string_u256" in llvm
+    assert "%fs_buf = call i8* @__threadon_gc_alloc(i64 64, i64 0)" in llvm
     assert "%fs_fd = fpext float %f to double" in llvm
     assert "snprintf(i8* %fs_buf, i64 64, i8* @.str." in llvm
+    assert "%fs = getelementptr i8, i8* %fs_buf, i64 0" in llvm
     assert "%bs_sel = select i1 %flag, i8* @.str." in llvm
     assert "%bs = getelementptr i8, i8* %bs_sel, i64 0" in llvm
     with pytest.raises(Exception, match="Cannot cast List\\[Int32\\] to String"):
@@ -593,9 +600,9 @@ def test_dict_print_formats_bool_float_and_unknown_types():
     assert "define i8* @__threadon_dict_str_Bool_Float32" in llvm
     assert "define i8* @__threadon_dict_str_Int32_String" in llvm
     assert "define i8* @__threadon_dict_str_Point_Int32" in llvm
-    assert "%kv_bstr = select i1 %kv," in llvm
-    assert has_msg(llvm, "%f") and has_msg(llvm, "%lld")
-    assert "float %vv" in llvm and "i64 %kv" in llvm
+    assert "%kss = select i1 %kv, i8* %kst, i8* %ksf" in llvm
+    assert has_msg(llvm, "%f") and has_msg(llvm, "%d")
+    assert "fpext float %vv to double" in llvm and "i32 %kv" in llvm
 
 
 def test_print_boolean_alias_and_unsupported_type():

@@ -1308,3 +1308,1310 @@ def main() -> Int32
     result = _run_source(source, debug=True)
     assert result.returncode == 0, result.stderr
     assert result.stdout == "-123\n3.500000\n"
+
+
+# --- second-round correctness regressions -----------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize("debug_mode", [False, True])
+def test_string_from_number_returns_gc_backed_buffer(debug_mode):
+    source = """\
+def tos(n: Int32) -> String
+    return String(n)
+
+def clobber() -> Int32
+    buf: List[Int32] = [1, 2, 3, 4, 5, 6, 7, 8]
+    return buf[0]
+
+def main() -> Int32
+    s: String = tos(12345678)
+    clobber()
+    print(s)
+    return 0
+"""
+    result = _run_source(source, debug=debug_mode)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "12345678\n"
+
+
+def test_numeric_to_string_casts_allocate_gc_buffers():
+    source = """\
+def tos(n: Int32) -> String
+    return String(n)
+
+def main() -> Int32
+    print(tos(7))
+    return 0
+"""
+    ir = compile_ir(source)
+    assert "@__threadon_gc_alloc(i64 32, i64 0)" in ir
+    assert "getelementptr i8, i8* %" in ir
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "l: List[List[Int32]] = [x]",
+        "l: List[List[Int32]] = []\n    l.append(x)",
+        "l: List[List[Int32]] = [[0]]\n    l.insert(0, x)",
+    ],
+    ids=["init", "append", "insert"],
+)
+def test_nested_list_storage_uses_copy_on_write(mutation):
+    source = f"""\
+def main() -> Int32
+    x: List[Int32] = [1, 2, 3]
+    {mutation}
+    x[0] = 9
+    print(x)
+    print(l[0])
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "[9, 2, 3]\n[1, 2, 3]\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            'd: Dict[String, List[Int32]] = {"x": x}\n'
+            "    x[0] = 9\n"
+            "    print(x)\n"
+            '    print(d["x"])',
+            "[9, 2, 3]\n[1, 2, 3]\n",
+        ),
+        (
+            "d: Dict[String, List[Int32]] = {}\n"
+            '    d["x"] = x\n'
+            "    x[0] = 9\n"
+            "    print(x)\n"
+            '    print(d["x"])',
+            "[9, 2, 3]\n[1, 2, 3]\n",
+        ),
+        (
+            'd: Dict[String, List[Int32]] = {"x": [1, 2, 3]}\n'
+            '    l: List[Int32] = d["x"]\n'
+            "    l[0] = 9\n"
+            '    print(d["x"])\n'
+            "    print(l)",
+            "[1, 2, 3]\n[9, 2, 3]\n",
+        ),
+    ],
+    ids=["init", "set", "get"],
+)
+def test_nested_dict_storage_uses_copy_on_write(body, expected):
+    source = f"""\
+def main() -> Int32
+    x: List[Int32] = [1, 2, 3]
+    {body}
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            "b: Bag = Bag(items=x)\n"
+            "    x[0] = 9\n"
+            "    print(x)\n"
+            "    print(b.items)",
+            "[9, 2, 3]\n[1, 2, 3]\n",
+        ),
+        (
+            "b: Bag = Bag(items=[0])\n"
+            "    b.items = x\n"
+            "    x[0] = 9\n"
+            "    print(x)\n"
+            "    print(b.items)",
+            "[9, 2, 3]\n[1, 2, 3]\n",
+        ),
+        (
+            "b: Bag = Bag(items=x)\n"
+            "    c: Bag = b\n"
+            "    c.items[0] = 9\n"
+            "    print(b.items)\n"
+            "    print(c.items)",
+            "[1, 2, 3]\n[9, 2, 3]\n",
+        ),
+        (
+            "b: Bag = Bag(items=x)\n"
+            "    mutate(b)\n"
+            "    print(b.items)",
+            "[1, 2, 3]\n",
+        ),
+    ],
+    ids=["init", "field-assign", "copy", "parameter"],
+)
+def test_nested_struct_storage_uses_copy_on_write(body, expected):
+    source = f"""\
+struct Bag:
+    items: List[Int32]
+
+def mutate(c: Bag) -> NoneType
+    c.items[0] = 9
+    return
+
+def main() -> Int32
+    x: List[Int32] = [1, 2, 3]
+    {body}
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
+
+
+GLOBAL_AGGREGATE_SOURCE = """\
+items: List[Int32] = [1, 2, 3]
+
+def main() -> Int32
+    print(items)
+    return 0
+"""
+
+
+def test_module_level_aggregate_initializer_is_emitted_and_called():
+    ir = compile_ir(GLOBAL_AGGREGATE_SOURCE)
+    assert "@items = global { i64, i64, i32* } zeroinitializer" in ir
+    assert "define void @__threadon_module_vars_init()" in ir
+    assert "call void @__threadon_module_vars_init()" in ir
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_module_level_aggregate_initializer_runs():
+    result = _run_source(GLOBAL_AGGREGATE_SOURCE)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "[1, 2, 3]\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "type_name,value,expected",
+    [
+        ("Int8", -128, "-128\n"),
+        ("Int16", -32768, "-32768\n"),
+        ("Int32", -2147483648, "-2147483648\n"),
+        ("Int64", -9223372036854775808, "-9223372036854775808\n"),
+        (
+            "Int256",
+            -57896044618658097711785492504343953926634992332820282019728792003956564819968,
+            "-57896044618658097711785492504343953926634992332820282019728792003956564819968\n",
+        ),
+    ],
+)
+def test_signed_minimum_literals_are_accepted(type_name, value, expected):
+    source = f"""\
+def main() -> Int32
+    x: {type_name} = {value}
+    print(x)
+    return 0
+"""
+    result = _run_source(source, debug=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
+
+
+I256_INDEX_SOURCE = """\
+def main() -> Int32
+    xs: List[Int32] = [1, 2, 3]
+    i: Int256 = 18446744073709551616
+    print(xs[i])
+    return 0
+"""
+
+
+def test_debug_i256_index_out_of_i64_range_has_a_guard():
+    ir = compile_ir(I256_INDEX_SOURCE, debug_mode=True)
+    assert "icmp sgt i256" in ir
+    assert "_wide_bad" in ir
+    assert "_wide_msg = getelementptr" in ir
+    assert "call void @__threadon_debug_error(i8* %" in ir
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_debug_i256_index_out_of_i64_range_is_rejected():
+    result = _run_source(I256_INDEX_SOURCE, debug=True)
+    assert result.returncode == 1
+    assert "List index out of bounds" in result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "expression,expected",
+    [
+        ('Int256("123456789012345678901234567890")',
+         "123456789012345678901234567890\n"),
+        ('Int256("-123456789012345678901234567890")',
+         "-123456789012345678901234567890\n"),
+    ],
+)
+def test_string_to_i256_conversion_handles_full_width(expression, expected):
+    source = f"""\
+def main() -> Int32
+    print({expression})
+    return 0
+"""
+    result = _run_source(source, debug=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "text",
+    [
+        "123456789012345678901234567890abc",
+        "1" + "0" * 78,
+        "-57896044618658097711785492504343953926634992332820282019728792003956564819969",
+    ],
+)
+def test_debug_string_to_i256_rejects_invalid_input(text):
+    source = f"""\
+def main() -> Int32
+    x: Int256 = Int256("{text}")
+    print(x)
+    return 0
+"""
+    result = _run_source(source, debug=True)
+    assert result.returncode != 0
+    assert "Invalid integer conversion" in result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_dict_print_uses_full_i256_values():
+    source = """\
+def main() -> Int32
+    d: Dict[String, Int256] = {"big": 123456789012345678901234567890, "small": 7}
+    print(d)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        "{big: 123456789012345678901234567890, small: 7}\n"
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_debug_i256_min_divided_by_minus_one_is_checked():
+    source = """\
+def main() -> Int32
+    two: UInt256 = 2
+    u: UInt256 = two ** 255
+    a: Int256 = Int256(u)
+    b: Int256 = -1
+    print(a // b)
+    return 0
+"""
+    result = _run_source(source, debug=True)
+    assert result.returncode == 1
+    assert "Signed division overflow (MIN / -1)" in result.stderr
+
+
+# --- third bug hunt regressions ---------------------------------------------
+
+
+def test_untyped_integer_literal_out_of_range_is_a_compile_error():
+    source = """\
+def main() -> Int32
+    print(2147483648)
+    return 0
+"""
+    with pytest.raises(
+        Exception,
+        match="Integer literal 2147483648 out of range for type 'Int32'",
+    ):
+        compile_ir(source)
+
+    # Explicit target types still admit wider constants.
+    compile_ir(
+        """\
+def main() -> Int32
+    print(Int64(2147483648))
+    return 0
+"""
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_negative_values_in_dict_literals_compile():
+    source = """\
+def main() -> Int32
+    d: Dict[String, Int32] = {"neg": -1}
+    print(d)
+    return 0
+"""
+    for debug in (False, True):
+        result = _run_source(source, debug=debug)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "{neg: -1}\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_module_scalar_constants_keep_their_values():
+    source = """\
+x: Int256 = 123456789012345678901234567890
+y: UInt256 = 987654321098765432109876543210
+z: Float16 = 1.5
+
+def main() -> Int32
+    print(x)
+    print(y)
+    print(z)
+    return 0
+"""
+    for debug in (False, True):
+        result = _run_source(source, debug=debug)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == (
+            "123456789012345678901234567890\n"
+            "987654321098765432109876543210\n"
+            "1.500000\n"
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize(
+    "type_name,literal,expected",
+    [
+        ("Bool", "True", "{a: true}"),
+        ("NoneType", "None", "{a: None}"),
+        ("List[Int32]", "[1, 2]", "{a: [1, 2]}"),
+        (
+            "UInt64",
+            "18446744073709551615",
+            "{max: 18446744073709551615}",
+        ),
+        (
+            "Dict[String, Int32]",
+            '{"inner": 7}',
+            "{outer: {inner: 7}}",
+        ),
+    ],
+)
+def test_dict_print_handles_non_scalar_and_unsigned_values(
+    type_name, literal, expected
+):
+    key = "max" if type_name == "UInt64" else (
+        "outer" if type_name.startswith("Dict[") else "a"
+    )
+    source = f"""\
+def main() -> Int32
+    d: Dict[String, {type_name}] = {{"{key}": {literal}}}
+    print(d)
+    return 0
+"""
+    for debug in (False, True):
+        result = _run_source(source, debug=debug)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == expected + "\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_struct_print_supports_dict_fields():
+    source = """\
+struct P:
+    d: Dict[String, Int32]
+
+def main() -> Int32
+    p: P = P(d={"a": 1})
+    print(p)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "{d: {a: 1}}\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_unsigned_wide_string_conversion_accepts_leading_plus():
+    source = """\
+def main() -> Int32
+    print(UInt8("+42"))
+    print(UInt256("+42"))
+    return 0
+"""
+    for debug in (False, True):
+        result = _run_source(source, debug=debug)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "42\n42\n"
+
+
+SHORT_CIRCUIT_SOURCE = """\
+def boom() -> Bool
+    print("boom")
+    return True
+
+def main() -> Int32
+    print(False and boom())
+    print(True or boom())
+    x: Int32 = 0
+    if x != 0 and 10 // x > 1:
+        print("bad")
+    else:
+        print("ok")
+    return 0
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+@pytest.mark.parametrize("debug", [False, True])
+def test_and_or_short_circuit_their_right_operands(debug):
+    result = _run_source(SHORT_CIRCUIT_SOURCE, debug=debug)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "False\nTrue\nok\n"
+
+
+def test_short_circuit_lowering_emits_conditional_branches():
+    source = """\
+def main() -> Int32
+    x: Bool = False and True
+    print(x)
+    return 0
+"""
+    ir = compile_ir(source)
+    assert "br i1" in ir
+    assert "phi i1" in ir
+
+
+FLOAT_DIVISION_SOURCE = """\
+def check(x: Float64) -> Int32
+    a: Float64 = x / 3.0
+    b: Float64 = x * 0.3333333333333333
+    if a == b:
+        print("mul")
+    else:
+        print("div")
+    return 0
+
+def main() -> Int32
+    check(0.7142857142857143)
+    return 0
+"""
+
+
+def test_release_optimizer_keeps_float_division():
+    ir = compile_ir(FLOAT_DIVISION_SOURCE)
+    assert "fdiv double" in ir
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_release_float_division_matches_debug_semantics():
+    for debug in (False, True):
+        result = _run_source(FLOAT_DIVISION_SOURCE, debug=debug)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "div\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_standalone_chained_list_mutator_writes_back_to_receiver():
+    source = """\
+def main() -> Int32
+    xs: List[Int32] = [1]
+    xs.append(2).insert(0, 3)
+    print(xs)
+    return 0
+"""
+    for debug in (False, True):
+        result = _run_source(source, debug=debug)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "[3, 1, 2]\n"
+
+
+def test_build_executable_keeps_manifest_link_flags(monkeypatch, tmp_path):
+    source = tmp_path / "native.c"
+    source.write_text("//")
+    toolchain = SimpleNamespace(
+        name="c", compiler="gcc", object_args=["-c"], object_ext="o", cxx=False,
+    )
+    mod = SimpleNamespace(
+        name="native",
+        is_native=True,
+        toolchain=toolchain,
+        native_source=source,
+        manifest_dir=tmp_path,
+        links=["-L/tmp/example-lib", "-Wl,-rpath,/tmp/example-lib", "m"],
+        flags=[],
+        extra_sources=[],
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    cli.build_executable("ir", tmp_path / "prog", native=[mod])
+
+    link_cmd = calls[-1]
+    assert "-L/tmp/example-lib" in link_cmd
+    assert "-Wl,-rpath,/tmp/example-lib" in link_cmd
+    assert "-lm" in link_cmd
+    assert "-l-L/tmp/example-lib" not in link_cmd
+    assert "-l-Wl,-rpath,/tmp/example-lib" not in link_cmd
+
+
+# --- fourth bug hunt regressions --------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_integer_literal_adapts_to_union_member():
+    source = """\
+def main() -> Int32
+    x: Int64 | Float32 = 1
+    print(Int64(x))
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_union_element_literal_in_list_is_boxed():
+    source = """\
+def main() -> Int32
+    xs: List[Int64 | Float32] = [1]
+    print(xs)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "[1]\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_union_literal_as_dict_key_is_boxed():
+    source = """\
+def main() -> Int32
+    d: Dict[Int64 | String, Int32] = {1: 2}
+    print(d)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "{1: 2}\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_union_literal_as_dict_value_is_boxed():
+    source = """\
+def main() -> Int32
+    d: Dict[String, Int64 | Float32] = {"a": 1}
+    print(d)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "{a: 1}\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_union_literal_argument_to_append_is_boxed():
+    source = """\
+def main() -> Int32
+    xs: List[Int64 | Float32] = []
+    xs.append(1)
+    print(xs)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "[1]\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_union_literal_return_is_boxed():
+    source = """\
+def f() -> Int64 | Float32:
+    return 1
+
+def main() -> Int32
+    print(Int64(f()))
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_field_assignment_adapts_wider_integer_literal():
+    source = """\
+class C:
+    x: Int64
+
+    def __init__(self: C):
+        self.x = 1
+
+def main() -> Int32
+    c: C = C()
+    print(c.x)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_integer_literal_in_float_list_becomes_float():
+    source = """\
+def main() -> Int32
+    xs: List[Float64] = [1]
+    print(xs)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "[1.000000]\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_integer_literal_in_float_dict_becomes_float():
+    source = """\
+def main() -> Int32
+    d: Dict[String, Float64] = {"a": 1}
+    print(d)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "{a: 1.000000}\n"
+
+
+def test_while_true_with_break_and_no_later_return_fails_compile():
+    source = """\
+def f(cond: Bool) -> Int32
+    while True:
+        if cond:
+            break
+        return 1
+
+def main() -> Int32
+    print(f(True))
+    return 0
+"""
+    with pytest.raises(Exception, match="does not return on all paths"):
+        compile_ir(source)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_runtime_floor_division_matches_constant_folding():
+    source = """\
+def main() -> Int32
+    print(-7 // 3)
+    x: Int32 = Int32(input(""))
+    y: Int32 = Int32(input(""))
+    print(x // y)
+    return 0
+"""
+    result = _run_source(source, stdin="-7\n3\n")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "-3\n-3\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_float_inequality_is_true_for_nan():
+    source = """\
+def main() -> Int32
+    x: Float64 = Float64("nan")
+    y: Float64 = Float64("nan")
+    print(x == y)
+    print(not (x == y))
+    print(x != y)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "False\nTrue\nTrue\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_debug_float_to_int_rejects_clamped_negative_infinity():
+    source = """\
+def main() -> Int32
+    x: Float16 = Float16("-inf")
+    y: Int64 = Int64(x)
+    print(y)
+    return 0
+"""
+    result = _run_source(source, debug=True)
+    assert result.returncode != 0
+    assert "Float-to-integer overflow" in result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_debug_unsigned_string_cast_rejects_minus_sign():
+    source = """\
+def main() -> Int32
+    print(UInt64("-1"))
+    return 0
+"""
+    result = _run_source(source, debug=True)
+    assert result.returncode != 0
+    assert "Invalid integer conversion" in result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_huge_unsigned_slice_index_is_not_negative():
+    source = """\
+def main() -> Int32
+    s: String = "hello"
+    print(s[UInt64("18446744073709551615"):])
+    xs: List[Int32] = [1, 2, 3, 4, 5]
+    print(xs[UInt64("18446744073709551615"):])
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "\n[]\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_huge_unsigned_insert_index_appends_instead_of_splicing():
+    source = """\
+def main() -> Int32
+    xs: List[Int32] = [1, 2, 3]
+    xs.insert(UInt64("18446744073709551615"), 99)
+    print(xs)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "[1, 2, 3, 99]\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_list_remove_accepts_union_elements():
+    source = """\
+def main() -> Int32
+    xs: List[Int32 | Float32] = []
+    v: Int32 | Float32 = 1
+    xs.append(v)
+    xs.remove(v)
+    print(xs)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "[]\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_nested_custom_str_is_used_inside_containers():
+    source = """\
+class Bike:
+    def __init__(self: Bike, brand: String):
+        self.brand: String = brand
+
+    def __str__(self: Bike) -> String:
+        return f"Bike({self.brand})"
+
+def main() -> Int32
+    b: Bike = Bike("Gazelle")
+    print(b)
+    xs: List[Bike] = [Bike("Gazelle")]
+    print(xs)
+    d: Dict[String, Bike] = {"b": Bike("Gazelle")}
+    print(d)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (
+        "Bike(Gazelle)\n[Bike(Gazelle)]\n{b: Bike(Gazelle)}\n"
+    )
+
+
+def test_importer_prefers_plain_module_over_later_native_manifest(tmp_path):
+    local = tmp_path / "local"
+    native = tmp_path / "native"
+    local.mkdir()
+    (native / "time").mkdir(parents=True)
+    (local / "time.th").write_text("def now() -> Int32\n    return 1\n")
+    (native / "time" / "manifest").write_text(
+        "module time\nlang cpp\nsource stub.cpp\nexport now Int64\n"
+    )
+    (native / "time" / "stub.cpp").write_text("// stub\n")
+
+    importer = Importer([local, native])
+    module = importer.load("time")
+    assert module.is_native is False
+    assert module.ast is not None
+
+
+def test_native_link_flags_pass_absolute_paths_verbatim():
+    from compiler.threadon.importer import native_link_flags
+
+    assert native_link_flags(
+        ["/opt/lib/libx.so", "m", "-L/opt", "./local.so"]
+    ) == ["/opt/lib/libx.so", "-lm", "-L/opt", "./local.so"]
+
+
+def test_build_native_shared_libs_includes_manifest_links(monkeypatch, tmp_path):
+    source = tmp_path / "native.cpp"
+    source.write_text("//")
+    toolchain = SimpleNamespace(
+        name="c", compiler="gcc", shared_args=["-shared", "-fPIC"],
+        object_args=["-c"], object_ext="o", cxx=False,
+    )
+    mod = SimpleNamespace(
+        name="native", is_native=True, toolchain=toolchain,
+        native_source=source, manifest_dir=tmp_path,
+        links=["/opt/lib/libx.so", "m", "-L/opt"],
+        flags=[], extra_sources=[],
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    cli.build_native_shared_libs([mod], tmp_path)
+    assert "/opt/lib/libx.so" in calls[0]
+    assert "-lm" in calls[0]
+    assert "-L/opt" in calls[0]
+
+
+def test_build_executable_accumulates_python_link_flags(monkeypatch, tmp_path):
+    calls = []
+    flags = [["-lpythonA"], ["-lpythonB"]]
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    def fake_flags():
+        return flags.pop(0)
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli, "_python_includes", lambda: [])
+    monkeypatch.setattr(cli, "_python_link_flags", fake_flags)
+
+    mods = []
+    for name in ("one", "two"):
+        source = tmp_path / f"{name}.cpp"
+        source.write_text("//")
+        toolchain = SimpleNamespace(
+            name="python", compiler="gcc", object_args=["-c"],
+            object_ext="o", cxx=False,
+        )
+        mods.append(SimpleNamespace(
+            name=name, is_native=True, toolchain=toolchain,
+            native_source=source, manifest_dir=tmp_path,
+            links=[], flags=[], extra_sources=[],
+        ))
+
+    cli.build_executable("ir", tmp_path / "prog", native=mods)
+    link_cmd = calls[-1]
+    assert "-lpythonA" in link_cmd
+    assert "-lpythonB" in link_cmd
+
+
+# --- fifth bug hunt regressions ---------------------------------------------
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_debug_modulo_by_zero_is_checked():
+    sources = [
+        """\
+def main() -> Int32
+    a: Int32 = 7
+    b: Int32 = 0
+    print(a % b)
+    return 0
+""",
+        """\
+def main() -> Int32
+    a: UInt32 = 7
+    b: UInt32 = UInt32(0)
+    print(a % b)
+    return 0
+""",
+    ]
+    for source in sources:
+        result = _run_source(source, debug=True)
+        assert result.returncode != 0
+        assert "Division by zero" in result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_debug_min_mod_minus_one_is_not_folded():
+    source = """\
+def main() -> Int32
+    x: Int32 = 0 - 2147483647
+    one: Int32 = 1
+    x = x - one
+    m: Int32 = -1
+    print(x % m)
+    return 0
+"""
+    result = _run_source(source, debug=True)
+    assert result.returncode != 0
+    assert "MIN / -1" in result.stderr
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_float_dict_keys_use_float_comparison():
+    source = """\
+def main() -> Int32
+    d: Dict[Float64, Int32] = {1.5: 10}
+    print(d[1.5])
+    d[2.5] = 20
+    print(d[2.5])
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "10\n20\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_debug_double_negation_keeps_overflow_check():
+    source = """\
+def negneg(x: Int32) -> Int32
+    y: Int32 = -x
+    z: Int32 = -y
+    return z
+
+def main() -> Int32
+    x: Int32 = 0 - 2147483647
+    one: Int32 = 1
+    x = x - one
+    print(negneg(x))
+    return 0
+"""
+    result = _run_source(source, debug=True)
+    assert result.returncode != 0
+    assert "Integer overflow in negation" in result.stderr
+
+
+def test_if_branches_cannot_declare_same_name_with_different_types():
+    source = """\
+def main() -> Int32
+    flag: Bool = Bool(input(""))
+    if flag:
+        x: Int32 = 1
+    else:
+        x: Float32 = 2.5
+    print(x)
+    return 0
+"""
+    with pytest.raises(Exception, match="conflicting types"):
+        compile_ir(source)
+
+
+def test_comptime_out_of_range_value_is_a_compile_error():
+    source = """\
+comptime x: Int8 = 1000
+
+def main() -> Int32
+    print(x)
+    return 0
+"""
+    with pytest.raises(Exception, match="does not fit comptime type 'Int8'"):
+        compile_ir(source)
+
+
+def test_comptime_string_value_is_rejected_for_integer_type():
+    source = """\
+comptime x: Int32 = "7"
+
+def main() -> Int32
+    print(x)
+    return 0
+"""
+    with pytest.raises(Exception, match="does not fit comptime type 'Int32'"):
+        compile_ir(source)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_comptime_while_supports_break_and_continue():
+    source = """\
+comptime A: Int32:
+    i: Int32 = 0
+    while i < 5:
+        i = i + 1
+        break
+    return i
+
+comptime B: Int32:
+    i: Int32 = 0
+    total: Int32 = 0
+    while i < 5:
+        i = i + 1
+        if i == 2:
+            continue
+        total = total + i
+    return total
+
+def main() -> Int32
+    print(A)
+    print(B)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n13\n"
+
+
+def test_manifest_class_method_requires_return_type():
+    from compiler.threadon.importer import ImporterError, parse_manifest
+
+    with pytest.raises(ImporterError, match="method needs"):
+        parse_manifest("module x\nclass C method f Int32 ->\n", "manifest")
+
+
+def test_manifest_class_method_rejects_unknown_type():
+    from compiler.threadon.importer import ImporterError, parse_manifest
+
+    with pytest.raises(ImporterError, match="unknown type 'Bogus'"):
+        parse_manifest(
+            "module x\nclass C method f Int32 -> Bogus\n", "manifest"
+        )
+
+
+def test_run_tests_accepts_explicit_suite_with_other_filename(tmp_path, capsys):
+    suite = tmp_path / "suite.th"
+    suite.write_text("def test_ok() -> Bool:\n    return True\n")
+    assert cli.main(["--run-tests", str(suite)]) == 0
+    captured = capsys.readouterr()
+    assert "[PASS] test_ok" in captured.out
+
+
+def test_project_run_rejects_build_only_flags(monkeypatch, tmp_path, capsys):
+    assert cli.main(["init", "p", "--dir", str(tmp_path)]) == 0
+    capsys.readouterr()
+    monkeypatch.chdir(tmp_path / "p")
+    for flag in ("--exe", "-o"):
+        args = ["run", flag, "output"]
+        assert cli.main(args) == 1
+        captured = capsys.readouterr()
+        assert "only valid for 'threadon build'" in captured.err
+
+
+# --- sixth bug hunt regressions ---------------------------------------------
+
+
+def test_function_parameters_do_not_leak_into_later_functions():
+    source = """\
+def f(x: Int32) -> Int32
+    return x
+
+def g() -> String
+    return x
+
+def main() -> Int32
+    return 0
+"""
+    with pytest.raises(Exception, match="Unknown variable or type 'x'"):
+        compile_ir(source)
+
+
+def test_nested_function_definitions_are_rejected():
+    source = """\
+def main() -> Int32
+    def inner() -> Int32
+        return 1
+    return inner()
+"""
+    with pytest.raises(Exception, match="Nested function definitions are not allowed"):
+        compile_ir(source)
+
+
+def test_import_aliases_inside_functions_do_not_leak():
+    source = """\
+def f() -> Int32
+    from math import abs as local_abs
+    return local_abs(-1)
+
+def g() -> Int32
+    return local_abs(-2)
+
+def main() -> Int32
+    print(g())
+    return 0
+"""
+    with pytest.raises(Exception, match="Unknown function 'local_abs'"):
+        compile_ir(source)
+
+
+def test_kwargs_values_are_checked_against_dict_value_type():
+    source = """\
+def f(**kw: Dict[String, Int32]) -> Int32
+    return kw["a"]
+
+def main() -> Int32
+    print(f(a="hello"))
+    return 0
+"""
+    with pytest.raises(Exception, match="keyword argument value expects type Int32"):
+        compile_ir(source)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_kwargs_values_are_adapted_to_wider_dict_value_type():
+    source = """\
+def f(**kw: Dict[String, Int64]) -> Int64
+    return kw["a"]
+
+def main() -> Int32
+    print(f(a=1))
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_for_loop_can_reuse_an_outer_variable():
+    source = """\
+def f(i: Int64) -> Int64
+    for i in range(3):
+        print(i)
+    return i
+
+def main() -> Int32
+    print(f(10))
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "0\n1\n2\n2\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_t_string_interpolations_with_same_type_are_not_cached_together():
+    source = """\
+a: String = t"{1 + 2}"
+b: String = t"{10 - 3}"
+
+def main() -> Int32
+    print(a)
+    print(b)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "3\n7\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_dict_literal_duplicate_keys_keep_the_last_value():
+    source = """\
+d: Dict[String, Int32] = {"a": 1, "a": 2}
+
+def main() -> Int32
+    print(len(d))
+    print(d["a"])
+    print(d)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n2\n{a: 2}\n"
+
+
+def test_run_rejects_exe_flag(tmp_path, capsys):
+    from pathlib import Path
+
+    source = (
+        Path(__file__).resolve().parent.parent
+        / "examples" / "01_hello" / "main.th"
+    )
+    exe = tmp_path / "prog"
+    assert cli.main(["--run", "--exe", str(exe), str(source)]) == 1
+    captured = capsys.readouterr()
+    assert "--run and --exe cannot be combined" in captured.err
+    assert not exe.exists()
+
+
+# --- explicit list types ----------------------------------------------------
+
+
+def test_for_loop_rejects_unannotated_inline_list():
+    for iterable in ("[1, 2, 3]", '[1, 2, "3"]'):
+        source = (
+            "def main() -> Int32\n"
+            f"    for i in {iterable}:\n"
+            "        print(i)\n"
+            "    return 0\n"
+        )
+        with pytest.raises(Exception, match="needs an explicit type annotation"):
+            compile_ir(source)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_for_loop_with_declared_list_still_works():
+    source = """\
+xs: List[Int32] = [1, 2, 3]
+
+def main() -> Int32
+    for i in xs:
+        print(i)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n2\n3\n"

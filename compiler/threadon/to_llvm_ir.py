@@ -68,6 +68,7 @@ class LLVMIRCompiler:
         self.native_symbols = {}
         self.func_name_set = {f.name for f in module.funcs}
         self.has_module_threads = "__threadon_module_threads" in self.func_name_set
+        self.has_module_var_init = "__threadon_module_vars_init" in self.func_name_set
         for exp in (native_exports or []):
             qname = f"{exp['module']}.{exp['name']}"
             self.native_symbols[qname] = (exp["name"], exp["ret"], exp["args"])
@@ -141,7 +142,7 @@ class LLVMIRCompiler:
                     const = "0"
             else:
                 llvm_type = self.to_llvm_type(var_type)
-                align = "4"
+                align = "32" if llvm_type == "i256" else "4"
                 if init_val is not None:
                     const = self._const_literal(init_val, var_type)
                 else:
@@ -588,6 +589,8 @@ class LLVMIRCompiler:
                 self.out.append(
                     f"  call void @__threadon_gc_add_root(i8* bitcast ({llvm_type}* @{name} to i8*), i64 {size})"
                 )
+        if getattr(self, 'has_module_var_init', False):
+            self.out.append("  call void @__threadon_module_vars_init()")
         if getattr(self, 'has_module_threads', False):
             self.out.append("  call void @__threadon_module_threads()")
         self.out.append("  %_r = call i32 @__threadon_real_main()")
@@ -1495,7 +1498,7 @@ class LLVMIRCompiler:
                 f"{ok_label}:",
             ]
             
-            if not unsigned and ltype in INT_LLVM_BITS and ltype != "i256":
+            if not unsigned and ltype in INT_LLVM_BITS:
                 width = INT_LLVM_BITS[ltype]
                 min_val = -(1 << (width - 1))
                 of_label = f"{res.lstrip('%')}_divof"
@@ -1524,7 +1527,12 @@ class LLVMIRCompiler:
                     f"{ok2_label}:",
                 ])
             
-            lines.append(f"{res} = {llvm_op} {ltype} {l}, {r}")
+            if not unsigned and not is_float and op == "floordiv":
+                lines.extend(
+                    self._emit_signed_floordiv_lines(res, ltype, l, r)
+                )
+            else:
+                lines.append(f"{res} = {llvm_op} {ltype} {l}, {r}")
             return lines
         
         if self.flag_inf and is_float:
@@ -1532,8 +1540,35 @@ class LLVMIRCompiler:
             return [f"{res} = {llvm_op} {ltype} {l}, {r}"] + self._emit_finite_check(
                 res, ltype, ctx
             )
-        return f"{res} = {llvm_op} {ltype} {l}, {r}"
+        lines = []
+        if not unsigned and not is_float and op == "floordiv":
+            lines.extend(self._emit_signed_floordiv_lines(res, ltype, l, r))
+        else:
+            lines.append(f"{res} = {llvm_op} {ltype} {l}, {r}")
+        return lines
 
+
+    def _emit_signed_floordiv_lines(self, res, ltype, l, r):
+        """Emit Python-style signed ``//`` without redefining ``res``."""
+        q = f"{res}_fq"
+        rem = f"{res}_frem"
+        neg_l = f"{res}_fnl"
+        neg_r = f"{res}_fnr"
+        diff = f"{res}_fnd"
+        nonzero = f"{res}_fnz"
+        adjust = f"{res}_fadj"
+        delta = f"{res}_fdelta"
+        return [
+            f"{q} = sdiv {ltype} {l}, {r}",
+            f"{rem} = srem {ltype} {l}, {r}",
+            f"{neg_l} = icmp slt {ltype} {l}, 0",
+            f"{neg_r} = icmp slt {ltype} {r}, 0",
+            f"{diff} = xor i1 {neg_l}, {neg_r}",
+            f"{nonzero} = icmp ne {ltype} {rem}, 0",
+            f"{adjust} = and i1 {diff}, {nonzero}",
+            f"{delta} = select i1 {adjust}, {ltype} 1, {ltype} 0",
+            f"{res} = sub {ltype} {q}, {delta}",
+        ]
 
     def _emit_str_concat(self, res, left, right):
         self.used_c_runtime.add("strlen")
@@ -1674,6 +1709,48 @@ class LLVMIRCompiler:
             if rtype == "i8*":
                 return self._emit_identity(res, src)
             if rtype in INT_LLVM_BITS:
+                if INT_LLVM_BITS[rtype] == 256:
+                    # strtol/strtoull are 64-bit and saturate on larger values,
+                    # so wide conversions need their own parser.
+                    signed = not tgt_unsigned
+                    helper = (
+                        "__threadon_parse_i256"
+                        if signed
+                        else "__threadon_parse_u256"
+                    )
+                    self.used_bigint_helpers.add(
+                        "parse_i256" if signed else "parse_u256"
+                    )
+                    pair = f"{res}_parsed"
+                    tmp = f"{res}_tmp"
+                    valid = f"{res}_valid"
+                    lines = [
+                        f"{pair} = call {{i256, i1}} @{helper}(i8* {src_op})",
+                        f"{tmp} = extractvalue {{i256, i1}} {pair}, 0",
+                        f"{valid} = extractvalue {{i256, i1}} {pair}, 1",
+                    ]
+                    if self.debug_mode:
+                        msg = "Invalid integer conversion"
+                        ctx = self._string_global("String → Integer cast")
+                        msg_global = self._string_global(msg)
+                        msg_size = len(msg.encode("utf-8")) + 1
+                        emsg = f"{res.lstrip('%')}_emsg"
+                        bad_label = f"{res.lstrip('%')}_badconv"
+                        ok_label = f"{res.lstrip('%')}_okconv"
+                        lines.extend([
+                            f"br i1 {valid}, label %{ok_label}, label %{bad_label}",
+                            "",
+                            f"{bad_label}:",
+                            f"  %{emsg} = getelementptr inbounds [{msg_size} x i8], [{msg_size} x i8]* {msg_global}, i64 0, i64 0",
+                            f"  call void @__threadon_debug_error(i8* %{emsg}, i8* {ctx})",
+                            "  unreachable",
+                            "",
+                            f"{ok_label}:",
+                        ])
+                        self._advance_label(ok_label)
+                    lines.append(f"{res} = add i256 {tmp}, 0")
+                    return lines
+
                 self.used_c_runtime.add("strtoull" if tgt_unsigned else "strtol")
                 tmp = f"{res}_tmp"
                 
@@ -1712,7 +1789,23 @@ class LLVMIRCompiler:
                         f"{errno_val} = load i32, i32* {errno_ptr}",
                         f"{no_range} = icmp eq i32 {errno_val}, 0",
                         f"{valid} = and i1 {chars_ok}, {no_range}",
-                        f"br i1 {valid}, label %{ok_label}, label %{bad_label}",
+                    ])
+                    branch_valid = valid
+                    if tgt_unsigned:
+                        # strtoull accepts a leading '-' and wraps it into a
+                        # huge value; an unsigned String cast must reject it.
+                        first_char = f"{res}_firstchar"
+                        is_minus = f"{res}_isminus"
+                        valid_unsigned = f"{res}_validunsigned"
+                        branch_valid = f"{res}_validfinal"
+                        lines.extend([
+                            f"  {first_char} = load i8, i8* {src_op}",
+                            f"  {is_minus} = icmp eq i8 {first_char}, 45",
+                            f"  {valid_unsigned} = xor i1 {is_minus}, true",
+                            f"  {branch_valid} = and i1 {valid}, {valid_unsigned}",
+                        ])
+                    lines.extend([
+                        f"br i1 {branch_valid}, label %{ok_label}, label %{bad_label}",
                         "",
                         f"{bad_label}:",
                         f"  %{emsg} = getelementptr inbounds [{msg_size} x i8], [{msg_size} x i8]* {msg_global}, i64 0, i64 0",
@@ -1861,16 +1954,14 @@ class LLVMIRCompiler:
         if rtype == "i8*":
             if src_type in INT_LLVM_BITS:
                 self.used_c_runtime.add("snprintf")
+                self.used_gc = True
                 buf = f"{res}_buf"
                 if src_type == "i256":
                     self.used_bigint_helpers.add("u256" if src_unsigned else "i256")
                     helper = "__threadon_to_string_u256" if src_unsigned else "__threadon_to_string_i256"
-                    buf = f"{res}_buf"
-                    ptr = f"{res}_ptr"
                     return [
-                        f"{buf} = alloca [256 x i8], align 8",
-                        f"{ptr} = getelementptr [256 x i8], [256 x i8]* {buf}, i64 0, i64 0",
-                        f"{res} = call i8* @{helper}(i256 {src_op}, i8* {ptr})"
+                        f"{buf} = call i8* @__threadon_gc_alloc(i64 256, i64 0)",
+                        f"{res} = call i8* @{helper}(i256 {src_op}, i8* {buf})"
                     ]
                 if src_type == "i64":
                     fmt = self._string_global("%llu" if src_unsigned else "%lld")
@@ -1888,29 +1979,29 @@ class LLVMIRCompiler:
                         arg = f"i32 {promoted}"
                         arg_lines = [f"{promoted} = {ext} {src_type} {src_op} to i32"]
                 return [
-                    f"{buf} = alloca [32 x i8], align 8",
+                    f"{buf} = call i8* @__threadon_gc_alloc(i64 32, i64 0)",
                     *arg_lines,
                     f"call i32 (i8*, i64, i8*, ...) @snprintf(i8* {buf}, i64 32, i8* {fmt}, {arg})",
-                    f"{res} = getelementptr [32 x i8], [32 x i8]* {buf}, i64 0, i64 0"
+                    f"{res} = getelementptr i8, i8* {buf}, i64 0"
                 ]
             if src_type in FLOAT_LLVM_TYPES:
                 self.used_c_runtime.add("snprintf")
+                self.used_gc = True
                 buf = f"{res}_buf"
                 fmt = self._string_global("%f")
                 if src_type == "double":
                     val = src_op
-                else:
-                    val = f"{res}_fd"
                     return [
-                        f"{buf} = alloca [64 x i8], align 8",
-                        f"{val} = fpext {src_type} {src_op} to double",
+                        f"{buf} = call i8* @__threadon_gc_alloc(i64 64, i64 0)",
                         f"call i32 (i8*, i64, i8*, ...) @snprintf(i8* {buf}, i64 64, i8* {fmt}, double {val})",
-                        f"{res} = getelementptr [64 x i8], [64 x i8]* {buf}, i64 0, i64 0"
+                        f"{res} = getelementptr i8, i8* {buf}, i64 0"
                     ]
+                val = f"{res}_fd"
                 return [
-                    f"{buf} = alloca [64 x i8], align 8",
+                    f"{buf} = call i8* @__threadon_gc_alloc(i64 64, i64 0)",
+                    f"{val} = fpext {src_type} {src_op} to double",
                     f"call i32 (i8*, i64, i8*, ...) @snprintf(i8* {buf}, i64 64, i8* {fmt}, double {val})",
-                    f"{res} = getelementptr [64 x i8], [64 x i8]* {buf}, i64 0, i64 0"
+                    f"{res} = getelementptr i8, i8* {buf}, i64 0"
                 ]
             if src_type == "i1":
                 self.used_c_runtime.add("snprintf")
@@ -2019,6 +2110,8 @@ class LLVMIRCompiler:
                     fmax = f"{res}_fmax"
                     too_big = f"{res}_toobig"
                     too_small = f"{res}_toosmall"
+                    is_nan = f"{res}_isnan"
+                    bad_or = f"{res}_badorb"
                     any_bad = f"{res}_anybad"
                     
                     # Compare against an exclusive bound as a floating-point
@@ -2028,7 +2121,9 @@ class LLVMIRCompiler:
                         f"0x{self._float_bound_hex(float(1 << tb), src_type)}",
                         f"{too_big} = fcmp oge {src_type} {src_op}, {fmax}",
                         f"{too_small} = fcmp olt {src_type} {src_op}, 0.0",
-                        f"{any_bad} = or i1 {too_big}, {too_small}",
+                        f"{is_nan} = fcmp uno {src_type} {src_op}, {src_op}",
+                        f"{bad_or} = or i1 {too_big}, {too_small}",
+                        f"{any_bad} = or i1 {bad_or}, {is_nan}",
                         f"br i1 {any_bad}, label %{bad_label}, label %{ok_label}",
                         "",
                         f"{bad_label}:",
@@ -2050,16 +2145,36 @@ class LLVMIRCompiler:
                     fmin = f"{res}_fmin"
                     too_big = f"{res}_toobig"
                     too_small = f"{res}_toosmall"
+                    is_nan = f"{res}_isnan"
+                    bad_or = f"{res}_badorb"
                     any_bad = f"{res}_anybad"
+                    min_float = float(-(1 << (tb - 1)))
+                    lower_is_inf = self._float_bound_is_inf(min_float, src_type)
                     
                     lines = [
                         f"{fmax} = fadd {src_type} 0.0, "
                         f"0x{self._float_bound_hex(float(1 << (tb - 1)), src_type)}",
                         f"{fmin} = fadd {src_type} 0.0, "
-                        f"0x{self._float_bound_hex(float(-(1 << (tb - 1))), src_type)}",
+                        f"0x{self._float_bound_hex(min_float, src_type)}",
                         f"{too_big} = fcmp oge {src_type} {src_op}, {fmax}",
                         f"{too_small} = fcmp olt {src_type} {src_op}, {fmin}",
-                        f"{any_bad} = or i1 {too_big}, {too_small}",
+                        f"{is_nan} = fcmp uno {src_type} {src_op}, {src_op}",
+                        f"{bad_or} = or i1 {too_big}, {too_small}",
+                    ]
+                    lower_bad = bad_or
+                    if lower_is_inf:
+                        # The lower bound was clamped to -inf, so ``-inf <
+                        # -inf`` is false. Reject -inf explicitly.
+                        at_min = f"{res}_atmin"
+                        lower_bad = f"{res}_lowerbad"
+                        lines.append(
+                            f"{at_min} = fcmp oeq {src_type} {src_op}, {fmin}"
+                        )
+                        lines.append(
+                            f"{lower_bad} = or i1 {bad_or}, {at_min}"
+                        )
+                    lines.extend([
+                        f"{any_bad} = or i1 {lower_bad}, {is_nan}",
                         f"br i1 {any_bad}, label %{bad_label}, label %{ok_label}",
                         "",
                         f"{bad_label}:",
@@ -2069,7 +2184,7 @@ class LLVMIRCompiler:
                         "",
                         f"{ok_label}:",
                         f"{res} = fptosi {src_type} {src_op} to {rtype}"
-                    ]
+                    ])
                     return lines
             
             return f"{res} = {'fptoui' if tgt_unsigned else 'fptosi'} {src_type} {src_op} to {rtype}"
@@ -2175,6 +2290,9 @@ class LLVMIRCompiler:
                 out.append(f"{tmp} = load atomic i8, i8* @{name} seq_cst, align 1")
                 out.append(f"{res} = trunc i8 {tmp} to i1")
                 return out
+            if llvm_type.startswith(("{", "%")):
+                # LLVM atomics cannot operate on aggregate values.
+                return f"{res} = load {llvm_type}, {llvm_type}* @{name}, align 4"
             return f"{res} = load atomic {llvm_type}, {llvm_type}* @{name} seq_cst, align 4"
         if op == "global_store":
             name = instr.args[0]
@@ -2187,7 +2305,15 @@ class LLVMIRCompiler:
                 out.append(f"{tmp} = zext i1 {val_op} to i8")
                 out.append(f"store atomic i8 {tmp}, i8* @{name} seq_cst, align 1")
                 return out
-            return f"store atomic {llvm_type} {val_op}, {llvm_type}* @{name} seq_cst, align 4"
+            lines = []
+            if llvm_type.startswith(("{", "%")):
+                lines.append(f"store {llvm_type} {val_op}, {llvm_type}* @{name}, align 4")
+            else:
+                lines.append(f"store atomic {llvm_type} {val_op}, {llvm_type}* @{name} seq_cst, align 4")
+            lines.extend(
+                self._emit_retain_lines(self._fresh_reg("gret"), val.type, val_op)
+            )
+            return lines
         if op == "global_rmw":
             name = instr.args[0]
             rmw_op = instr.args[1]
@@ -2219,43 +2345,14 @@ class LLVMIRCompiler:
 
         if op == "ref_copy":
             src = instr.args[0]
-            if src.type.startswith("List["):
-                src_llvm = self.to_llvm_type(src.type)
-                src_op = self.operand(src, materialize=False)
-                data = f"{res}_rc_data"
-                data_i8 = f"{res}_rc_i8"
-                self.used_gc = True
-                id_lines = self._emit_identity(res, src)
-                if isinstance(id_lines, str):
-                    id_lines = [id_lines]
-                return [
-                    f"{data} = extractvalue {src_llvm} {src_op}, 2",
-                    f"{data_i8} = bitcast {self.to_llvm_type(src.type[5:-1])}* {data} to i8*",
-                    f"call void @__threadon_gc_retain(i8* {data_i8})",
-                    *id_lines,
-                ]
-            if src.type.startswith("Dict["):
-                src_llvm = self.to_llvm_type(src.type)
-                src_op = self.operand(src, materialize=False)
-                k_ty, v_ty = self._parse_dict_kv_types(src.type)
-                k_llvm = self.to_llvm_type(k_ty)
-                v_llvm = self.to_llvm_type(v_ty)
-                kd = f"{res}_rc_kd"
-                vd = f"{res}_rc_vd"
-                self.used_gc = True
-                id_lines = self._emit_identity(res, src)
-                if isinstance(id_lines, str):
-                    id_lines = [id_lines]
-                return [
-                    f"{kd} = extractvalue {src_llvm} {src_op}, 1",
-                    f"{vd} = extractvalue {src_llvm} {src_op}, 2",
-                    f"{res}_rc_kd8 = bitcast {k_llvm}* {kd} to i8*",
-                    f"{res}_rc_vd8 = bitcast {v_llvm}* {vd} to i8*",
-                    f"call void @__threadon_gc_retain(i8* {res}_rc_kd8)",
-                    f"call void @__threadon_gc_retain(i8* {res}_rc_vd8)",
-                    *id_lines,
-                ]
-            return self._emit_identity(res, src)
+            src_op = self.operand(src, materialize=False)
+            retain_lines = self._emit_retain_lines(
+                f"{res}_rc", src.type, src_op
+            )
+            id_lines = self._emit_identity(res, src)
+            if isinstance(id_lines, str):
+                id_lines = [id_lines]
+            return [*retain_lines, *id_lines]
 
         if op == "neg":
             if is_union_type(instr.args[0].type):
@@ -2383,6 +2480,79 @@ class LLVMIRCompiler:
             f"call void @__threadon_gc_barrier(i64 {slot}, i64 {size})",
         ]
 
+    def _type_has_managed(self, t, seen=None):
+        """Whether a Threadon type owns GC-backed payloads."""
+        if not isinstance(t, str):
+            return False
+        if t.startswith("List[") or t.startswith("Dict["):
+            return True
+        if is_union_type(t):
+            return any(self._type_has_managed(m, seen) for m in union_members(t))
+        if t in self.module.types:
+            if seen is None:
+                seen = set()
+            if t in seen:
+                return False
+            seen.add(t)
+            return any(
+                self._type_has_managed(ft, seen)
+                for ft in self.module.types[t].values()
+            )
+        return False
+
+    def _emit_retain_lines(self, base, t, val_op, seen=None):
+        """Retain every GC-backed payload owned by ``val_op`` of type ``t``.
+
+        Refcounts drive COW: when an aggregate is stored or copied, the new
+        owner needs its own reference to each backing buffer.  Missing retains
+        show up as aliasing after a mutation through the old name.
+        """
+        if not self._type_has_managed(t):
+            return []
+        self.used_gc = True
+        llvm = self.to_llvm_type(t)
+        lines = []
+        if t.startswith("List["):
+            elem_llvm = self.to_llvm_type(t[5:-1])
+            data = f"{base}_d"
+            data8 = f"{base}_d8"
+            lines.extend([
+                f"{data} = extractvalue {llvm} {val_op}, 2",
+                f"{data8} = bitcast {elem_llvm}* {data} to i8*",
+                f"call void @__threadon_gc_retain(i8* {data8})",
+            ])
+        elif t.startswith("Dict["):
+            k_ty, v_ty = self._parse_dict_kv_types(t)
+            k_llvm = self.to_llvm_type(k_ty)
+            v_llvm = self.to_llvm_type(v_ty)
+            kd = f"{base}_kd"
+            vd = f"{base}_vd"
+            lines.extend([
+                f"{kd} = extractvalue {llvm} {val_op}, 1",
+                f"{vd} = extractvalue {llvm} {val_op}, 2",
+                f"{base}_kd8 = bitcast {k_llvm}* {kd} to i8*",
+                f"{base}_vd8 = bitcast {v_llvm}* {vd} to i8*",
+                f"call void @__threadon_gc_retain(i8* {base}_kd8)",
+                f"call void @__threadon_gc_retain(i8* {base}_vd8)",
+            ])
+        elif t in self.module.types:
+            if seen is None:
+                seen = set()
+            if t in seen:
+                return []
+            seen.add(t)
+            for fname, ftype in self.module.types[t].items():
+                if not self._type_has_managed(ftype, seen):
+                    continue
+                idx = self.struct_field_indices[t][fname]
+                fv = f"{base}_{fname}"
+                fllvm = self.to_llvm_type(ftype)
+                lines.append(f"{fv} = extractvalue {llvm} {val_op}, {idx}")
+                lines.extend(
+                    self._emit_retain_lines(f"{fv}_r", ftype, fv, seen)
+                )
+        return lines
+
     def _error(self, msg):
         abort(msg, file=sys.stderr)
 
@@ -2395,11 +2565,16 @@ class LLVMIRCompiler:
         return format(struct.unpack('<Q', struct.pack('<d', fval))[0], '016X')
 
     @staticmethod
-    def _float_bound_hex(fval, llvm_type):
-        """LLVM hex float literal for a bound, clamped to the source format."""
+    def _float_bound_is_inf(fval, llvm_type):
+        """Whether ``fval`` is clamped to infinity in ``llvm_type``."""
         limits = {"half": 65504.0, "float": 3.4028234663852886e38}
         limit = limits.get(llvm_type)
-        if limit is not None and abs(fval) > limit:
+        return limit is not None and abs(fval) > limit
+
+    @staticmethod
+    def _float_bound_hex(fval, llvm_type):
+        """LLVM hex float literal for a bound, clamped to the source format."""
+        if LLVMIRCompiler._float_bound_is_inf(fval, llvm_type):
             fval = math.copysign(math.inf, fval)
         return format(struct.unpack('<Q', struct.pack('<d', fval))[0], '016X')
 
@@ -2651,7 +2826,7 @@ class LLVMIRCompiler:
             "cmp_le": "ole" if is_float else ("ule" if unsigned else "sle"),
             "cmp_ge": "oge" if is_float else ("uge" if unsigned else "sge"),
             "cmp_eq": "oeq" if is_float else "eq",
-            "cmp_ne": "one" if is_float else "ne",
+            "cmp_ne": "une" if is_float else "ne",
         }
         pred = pred_map[op]
         if not is_float and ltype not in ("i1", "i8", "i16", "i32", "i64", "i128", "i256"):
@@ -2983,6 +3158,32 @@ class LLVMIRCompiler:
             cls = self.module.class_bases.get(cls)
         return None
 
+    def _emit_struct_string_lines(self, out, tname, value, fresh, indent="  "):
+        """Return an i8* string for a struct, honouring a custom ``__str__``."""
+        res = fresh("cstr")
+        llvm = self.to_llvm_type(tname)
+        str_func = self._class_str_function(tname)
+        if str_func is not None:
+            owner = str_func.rsplit(".", 1)[0]
+            if owner != tname:
+                owner_llvm = self.to_llvm_type(owner)
+                upv = self._upcast_struct(out, value, tname, owner, fresh)
+                out.append(
+                    f"{indent}{res} = call i8* @{str_func}({owner_llvm} {upv})"
+                )
+            else:
+                out.append(
+                    f"{indent}{res} = call i8* @{str_func}({llvm} {value})"
+                )
+            return res
+
+        tag = re.sub(r"[^A-Za-z0-9]", "_", tname)
+        self.used_struct_print.add(tname)
+        out.append(
+            f"{indent}{res} = call i8* @__threadon_struct_str_{tag}({llvm} {value})"
+        )
+        return res
+
     def _upcast_struct(self, lines, value, src_type, dst_type, fresh):
         if src_type == dst_type:
             return value
@@ -3159,13 +3360,20 @@ class LLVMIRCompiler:
             out.append(f"  {es} = call i8* @__threadon_list_str_{inner_tag}({f_llvm} {value})")
             out.append(f"  {ff} = getelementptr inbounds [3 x i8], [3 x i8]* {f_str}, i64 0, i64 0")
             out.append(f"  {fc} = call i32 (i8*, i64, i8*, ...) @snprintf(i8* {ptr}, i64 {size}, i8* {ff}, i8* {es})")
-        elif f_llvm.startswith("%struct."):
-            inner_tag = re.sub(r"[^A-Za-z0-9]", "_", ftype)
-            self.used_struct_print.add(ftype)
+        elif isinstance(ftype, str) and ftype.startswith("Dict["):
+            inner_kv = ftype[5:-1]
+            inner_tag = re.sub(r"[^A-Za-z0-9]", "_", inner_kv)
+            self.used_dict_print.add(inner_kv)
             es = fresh("es")
             ff = fresh("f")
             fc = fresh("c")
-            out.append(f"  {es} = call i8* @__threadon_struct_str_{inner_tag}({f_llvm} {value})")
+            out.append(f"  {es} = call i8* @__threadon_dict_str_{inner_tag}({f_llvm} {value})")
+            out.append(f"  {ff} = getelementptr inbounds [3 x i8], [3 x i8]* {f_str}, i64 0, i64 0")
+            out.append(f"  {fc} = call i32 (i8*, i64, i8*, ...) @snprintf(i8* {ptr}, i64 {size}, i8* {ff}, i8* {es})")
+        elif f_llvm.startswith("%struct."):
+            es = self._emit_struct_string_lines(out, ftype, value, fresh)
+            ff = fresh("f")
+            fc = fresh("c")
             out.append(f"  {ff} = getelementptr inbounds [3 x i8], [3 x i8]* {f_str}, i64 0, i64 0")
             out.append(f"  {fc} = call i32 (i8*, i64, i8*, ...) @snprintf(i8* {ptr}, i64 {size}, i8* {ff}, i8* {es})")
         else:
@@ -3217,11 +3425,14 @@ class LLVMIRCompiler:
         """Return LLVM constant representation for a literal value."""
         if var_type == "Bool":
             return "true" if value else "false"
-        if var_type in ("Int8","Int16","Int32","Int64","UInt8","UInt16","UInt32","UInt64"):
+        if var_type in (
+            "Int8", "Int16", "Int32", "Int64", "Int256",
+            "UInt8", "UInt16", "UInt32", "UInt64", "UInt256",
+        ):
             return str(value)
-        if var_type in ("Float32","Float64"):
+        if var_type in ("Float16", "Float32", "Float64"):
             s = str(value)
-            if "." not in s:
+            if "." not in s and "e" not in s and "E" not in s:
                 s += ".0"
             return s
         if var_type == "String":
@@ -3237,6 +3448,13 @@ class LLVMIRCompiler:
                 self._emit_to_string_u256()
             elif kind == "i256":
                 self._emit_to_string_i256()
+            self.out.append("")
+
+        if "parse_u256" in kinds:
+            self._emit_parse_256_helper(signed=False)
+            self.out.append("")
+        if "parse_i256" in kinds:
+            self._emit_parse_256_helper(signed=True)
             self.out.append("")
 
         for width, unsigned in sorted(self.used_checked_pow_widths):
@@ -3316,6 +3534,127 @@ class LLVMIRCompiler:
         self.out.append("body:")
         self.out.append("  ret i8* %s")
         self.out.append("}")
+    def _emit_parse_256_helper(self, signed):
+        """Emit a strict decimal parser returning ``{i256, i1}``.
+
+        The flag is true only when the whole string was a valid decimal value
+        that fits the target width.  Debug casts branch on it; normal casts use
+        the wrapped numeric result.
+        """
+        name = "__threadon_parse_i256" if signed else "__threadon_parse_u256"
+        max_ext = str((1 << 256) - 1)
+        max_mag = str((1 << 255) - 1)
+        prefix = [
+            f"define {{i256, i1}} @{name}(i8* %s) {{",
+            "entry:",
+            "  %cur = alloca i8*",
+            "  %acc = alloca i256",
+            "  store i256 0, i256* %acc",
+            "  %ok = alloca i1",
+            "  store i1 true, i1* %ok",
+            "  %seen = alloca i1",
+            "  store i1 false, i1* %seen",
+        ]
+        if signed:
+            prefix.extend([
+                "  %neg = alloca i1",
+                "  %first = load i8, i8* %s",
+                "  %minus = icmp eq i8 %first, 45",
+                "  %plus = icmp eq i8 %first, 43",
+                "  %hassign = or i1 %minus, %plus",
+                "  br i1 %hassign, label %skip_sign, label %no_sign",
+                "",
+                "skip_sign:",
+                "  store i1 %minus, i1* %neg",
+                "  %adv = getelementptr i8, i8* %s, i64 1",
+                "  store i8* %adv, i8** %cur",
+                "  br label %loop",
+                "",
+                "no_sign:",
+                "  store i1 false, i1* %neg",
+                "  store i8* %s, i8** %cur",
+                "  br label %loop",
+            ])
+        else:
+            prefix.extend([
+                "  %first = load i8, i8* %s",
+                "  %plus = icmp eq i8 %first, 43",
+                "  br i1 %plus, label %skip_sign, label %no_sign",
+                "",
+                "skip_sign:",
+                "  %adv = getelementptr i8, i8* %s, i64 1",
+                "  store i8* %adv, i8** %cur",
+                "  br label %loop",
+                "",
+                "no_sign:",
+                "  store i8* %s, i8** %cur",
+                "  br label %loop",
+            ])
+        body = [
+            "",
+            "loop:",
+            "  %p = load i8*, i8** %cur",
+            "  %c = load i8, i8* %p",
+            "  %isend = icmp eq i8 %c, 0",
+            "  br i1 %isend, label %done, label %digit",
+            "",
+            "digit:",
+            "  %ge = icmp uge i8 %c, 48",
+            "  %le = icmp ule i8 %c, 57",
+            "  %isdigit = and i1 %ge, %le",
+            "  %ok_old = load i1, i1* %ok",
+            "  %ok_digit = and i1 %ok_old, %isdigit",
+            "  store i1 true, i1* %seen",
+            "  %d8 = sub i8 %c, 48",
+            "  %d512 = zext i8 %d8 to i512",
+            "  %a256 = load i256, i256* %acc",
+            "  %a512 = zext i256 %a256 to i512",
+            "  %ten = mul i512 %a512, 10",
+            "  %next512 = add i512 %ten, %d512",
+            f"  %over = icmp ugt i512 %next512, {max_ext}",
+            "  %notover = xor i1 %over, true",
+            "  %ok_next = and i1 %ok_digit, %notover",
+            "  store i1 %ok_next, i1* %ok",
+            "  %next256 = trunc i512 %next512 to i256",
+            "  store i256 %next256, i256* %acc",
+            "  %pnext = getelementptr i8, i8* %p, i64 1",
+            "  store i8* %pnext, i8** %cur",
+            "  br label %loop",
+            "",
+            "done:",
+            "  %ok_final0 = load i1, i1* %ok",
+            "  %seen_final = load i1, i1* %seen",
+            "  %ok_final1 = and i1 %ok_final0, %seen_final",
+            "  %a_final = load i256, i256* %acc",
+        ]
+        if signed:
+            neg_mag = str(1 << 255)
+            body.extend([
+                f"  %posmax = icmp ugt i256 %a_final, {max_mag}",
+                f"  %negmax = icmp ugt i256 %a_final, {neg_mag}",
+                "  %neg_final = load i1, i1* %neg",
+                "  %notneg = xor i1 %neg_final, true",
+                "  %badpos = and i1 %posmax, %notneg",
+                "  %badneg = and i1 %negmax, %neg_final",
+                "  %badmag = or i1 %badpos, %badneg",
+                "  %inrange = xor i1 %badmag, true",
+                "  %ok_final = and i1 %ok_final1, %inrange",
+                "  %negv = sub i256 0, %a_final",
+                "  %value = select i1 %neg_final, i256 %negv, i256 %a_final",
+            ])
+        else:
+            body.extend([
+                "  %ok_final = add i1 %ok_final1, false",
+                "  %value = add i256 %a_final, 0",
+            ])
+        body.extend([
+            "  %r0 = insertvalue {i256, i1} undef, i256 %value, 0",
+            "  %r1 = insertvalue {i256, i1} %r0, i1 %ok_final, 1",
+            "  ret {i256, i1} %r1",
+            "}",
+        ])
+        self.out.extend(prefix + body)
+
     def _emit_pow_helper_checked(self, width, unsigned):
         t = f"i{width}"
         ext = "zext" if unsigned else "sext"
@@ -3574,6 +3913,22 @@ class LLVMIRCompiler:
                 f"  %c = call i32 (i8*, i64, i8*, ...) @snprintf("
                 f"i8* %pe, i64 %relem, i8* %f, i8* {es})"
             )
+        elif isinstance(elem_t, str) and elem_t.startswith("Dict["):
+            inner_kv = elem_t[5:-1]
+            inner_tag = re.sub(r"[^A-Za-z0-9]", "_", inner_kv)
+            self.used_dict_print.add(inner_kv)
+            es = fresh("es")
+            out.append(
+                f"  {es} = call i8* @__threadon_dict_str_{inner_tag}({elem_llvm} %v)"
+            )
+            out.append(
+                "  %f = getelementptr inbounds [3 x i8], [3 x i8]* "
+                f"{self._string_global('%s')}, i64 0, i64 0"
+            )
+            out.append(
+                f"  %c = call i32 (i8*, i64, i8*, ...) @snprintf("
+                f"i8* %pe, i64 %relem, i8* %f, i8* {es})"
+            )
         elif elem_t == "NoneType":
             np = fresh("np")
             out.append(
@@ -3676,13 +4031,7 @@ class LLVMIRCompiler:
                 f"i8* %pe, i64 %relem, i8* %f, i8* %v)"
             )
         elif elem_llvm.startswith("%struct."):
-            inner_tag = re.sub(r"[^A-Za-z0-9]", "_", elem_t)
-            self.used_struct_print.add(elem_t)
-            es = fresh("es")
-            out.append(
-                f"  {es} = call i8* @__threadon_struct_str_{inner_tag}("
-                f"{elem_llvm} %v)"
-            )
+            es = self._emit_struct_string_lines(out, elem_t, "%v", fresh)
             out.append(
                 "  %f = getelementptr inbounds [3 x i8], [3 x i8]* "
                 f"{self._string_global('%s')}, i64 0, i64 0"
@@ -3722,7 +4071,7 @@ class LLVMIRCompiler:
             self.out.append(line)
 
     def _emit_dict_str_helper(self, kv_t):
-        key_t, val_t = kv_t.split(",", 1)
+        key_t, val_t = self._parse_dict_kv_types(f"Dict[{kv_t}]")
         key_llvm = self.to_llvm_type(key_t)
         val_llvm = self.to_llvm_type(val_t)
         dict_llvm = f"{{ i64, {key_llvm}*, {val_llvm}* }}"
@@ -3776,16 +4125,11 @@ class LLVMIRCompiler:
         out.append(f"  %pk = getelementptr i8, i8* %bufp, i64 %boff")
         self._emit_remaining_size(out, "  ", buf_size, "%boff", "%rkey")
 
-        if is_union_type(key_t):
-            kbuf = self._value_to_string_lines(
-                out, key_t, "%kv", "%ks", "  ", buf_size
-            )
-            out.append(f"  %fk = getelementptr inbounds [3 x i8], [3 x i8]* {self._string_global('%s')}, i64 0, i64 0")
-            out.append(f"  %ck = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %pk, i64 %rkey, i8* %fk, i8* {kbuf})")
-        else:
-            kf = self._emit_type_snprintf(out, key_t, "%kv", "  ", buf_size)
-            out.append(f"  %fk = getelementptr inbounds [{len(kf) + 1} x i8], [{len(kf) + 1} x i8]* {self._string_global(kf)}, i64 0, i64 0")
-            out.append(f"  %ck = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %pk, i64 %rkey, i8* %fk, {self._snprintf_arg(key_t, '%kv', out, '  ')})")
+        kbuf = self._value_to_string_lines(
+            out, key_t, "%kv", "%ks", "  ", buf_size
+        )
+        out.append(f"  %fk = getelementptr inbounds [3 x i8], [3 x i8]* {self._string_global('%s')}, i64 0, i64 0")
+        out.append(f"  %ck = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %pk, i64 %rkey, i8* %fk, i8* {kbuf})")
         out.append(f"  %kl = call i64 @strlen(i8* %pk)")
         out.append(f"  %koff = add i64 %boff, %kl")
 
@@ -3800,16 +4144,11 @@ class LLVMIRCompiler:
         out.append(f"  %pv = getelementptr i8, i8* %bufp, i64 %voff")
         self._emit_remaining_size(out, "  ", buf_size, "%voff", "%rval")
 
-        if is_union_type(val_t):
-            vbuf = self._value_to_string_lines(
-                out, val_t, "%vv", "%vs", "  ", buf_size
-            )
-            out.append(f"  %fv = getelementptr inbounds [3 x i8], [3 x i8]* {self._string_global('%s')}, i64 0, i64 0")
-            out.append(f"  %cv = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %pv, i64 %rval, i8* %fv, i8* {vbuf})")
-        else:
-            vf = self._emit_type_snprintf(out, val_t, "%vv", "  ", buf_size)
-            out.append(f"  %fv = getelementptr inbounds [{len(vf) + 1} x i8], [{len(vf) + 1} x i8]* {self._string_global(vf)}, i64 0, i64 0")
-            out.append(f"  %cv = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %pv, i64 %rval, i8* %fv, {self._snprintf_arg(val_t, '%vv', out, '  ')})")
+        vbuf = self._value_to_string_lines(
+            out, val_t, "%vv", "%vs", "  ", buf_size
+        )
+        out.append(f"  %fv = getelementptr inbounds [3 x i8], [3 x i8]* {self._string_global('%s')}, i64 0, i64 0")
+        out.append(f"  %cv = call i32 (i8*, i64, i8*, ...) @snprintf(i8* %pv, i64 %rval, i8* %fv, i8* {vbuf})")
         out.append(f"  %vl = call i64 @strlen(i8* %pv)")
         out.append(f"  %newoff = add i64 %voff, %vl")
         out.append(f"  %inc = add i64 %i, 1")
@@ -3842,14 +4181,50 @@ class LLVMIRCompiler:
                 f"{indent}{res} = call i8* @__threadon_union_str_{tag}({self.to_llvm_type(t)} {val})"
             )
             return res
+        if t == "NoneType":
+            none = self._string_global("None")
+            res = self._fresh_reg("nonep")
+            out.append(
+                f"{indent}{res} = getelementptr inbounds [5 x i8], "
+                f"[5 x i8]* {none}, i64 0, i64 0"
+            )
+            return res
+        if isinstance(t, str) and t.startswith("List["):
+            inner_t = t[5:-1]
+            tag = re.sub(r"[^A-Za-z0-9]", "_", inner_t)
+            self.used_list_print.add(inner_t)
+            res = self._fresh_reg("lstr")
+            out.append(
+                f"{indent}{res} = call i8* @__threadon_list_str_{tag}({self.to_llvm_type(t)} {val})"
+            )
+            return res
+        if isinstance(t, str) and t.startswith("Dict["):
+            inner_t = t[5:-1]
+            tag = re.sub(r"[^A-Za-z0-9]", "_", inner_t)
+            self.used_dict_print.add(inner_t)
+            res = self._fresh_reg("dstr")
+            out.append(
+                f"{indent}{res} = call i8* @__threadon_dict_str_{tag}({self.to_llvm_type(t)} {val})"
+            )
+            return res
         llvm = self.to_llvm_type(t)
+        if llvm.startswith("%struct."):
+            def fresh(base):
+                return self._fresh_reg(base)
+
+            return self._emit_struct_string_lines(
+                out, t, val, fresh, indent=indent
+            )
         fmtreg = self._fresh_reg("f")
         conv = self._fresh_reg("c")
-        out.append(f"{indent}{buf} = alloca [{buf_size} x i8], align 8")
+        self.used_c_runtime.add("snprintf")
+        self.used_gc = True
+        out.append(
+            f"{indent}{buf} = call i8* @__threadon_gc_alloc(i64 {buf_size}, i64 0)"
+        )
         bufp = f"{buf}p"
         out.append(
-            f"{indent}{bufp} = getelementptr inbounds [{buf_size} x i8], "
-            f"[{buf_size} x i8]* {buf}, i64 0, i64 0"
+            f"{indent}{bufp} = getelementptr i8, i8* {buf}, i64 0"
         )
         fmt = fmtreg
         if t == "String":
@@ -3932,25 +4307,6 @@ class LLVMIRCompiler:
             raise compile_error(f"list print: unsupported element type '{t}'")
         return bufp
 
-    def _emit_type_snprintf(self, out, t, var, indent, buf_size):
-        if t == "String":
-            return "%s"
-        if t == "bool" or t in ("Bool", "Boolean"):
-            tmp = f"{var}_bstr"
-            out.append(
-                f"{indent}{tmp} = select i1 {var}, "
-                f"getelementptr inbounds [5 x i8], [5 x i8]* "
-                f"{self._string_global('true')}, i64 0, i64 0, "
-                f"getelementptr inbounds [6 x i8], [6 x i8]* "
-                f"{self._string_global('false')}, i64 0, i64 0"
-            )
-            return "%s"
-        if t in THREADON_INT_BITS or t == "int":
-            return "%lld"
-        if t == "float" or t in ("Float16", "Float32", "Float64"):
-            return "%f"
-        return "%lld"
-
     def _emit_remaining_size(self, out, indent, buf_size, off, result):
         """Compute a clamped snprintf size for a write at ``off``."""
         diff = self._fresh_reg("remd")
@@ -3958,34 +4314,6 @@ class LLVMIRCompiler:
         out.append(f"{indent}{diff} = sub i64 {buf_size}, {off}")
         out.append(f"{indent}{cmp} = icmp ult i64 {off}, {buf_size}")
         out.append(f"{indent}{result} = select i1 {cmp}, i64 {diff}, i64 0")
-
-    def _snprintf_arg(self, t, var, out=None, indent=""):
-        if t == "String":
-            return f"i8* {var}"
-        if t == "bool" or t in ("Bool", "Boolean"):
-            tmp = f"{var}_bstr"
-            return f"i8* {tmp}"
-        if t in THREADON_INT_BITS or t == "int":
-            llvm = self.to_llvm_type(t)
-            if llvm in ("i8", "i16", "i32"):
-                promoted = f"{var}_prom"
-                ext = "zext" if self._is_unsigned(t) else "sext"
-                if out is not None:
-                    out.append(f"{indent}{promoted} = {ext} {llvm} {var} to i64")
-                return f"i64 {promoted}"
-            if llvm == "i256" and out is not None:
-                promoted = f"{var}_prom"
-                out.append(f"{indent}{promoted} = trunc i256 {var} to i64")
-                return f"i64 {promoted}"
-            return f"i64 {var}"
-        if t == "float" or t in ("Float16", "Float32", "Float64"):
-            llvm = self.to_llvm_type(t)
-            if llvm != "double" and out is not None:
-                promoted = f"{var}_prom"
-                out.append(f"{indent}{promoted} = fpext {llvm} {var} to double")
-                return f"double {promoted}"
-            return f"double {var}"
-        return f"i64 {var}"
 
     def _emit_struct_init(self, res, instr):
         struct_name = instr.args[0]
@@ -4000,7 +4328,7 @@ class LLVMIRCompiler:
             ftype = self.to_llvm_type(fval.type)
             foperand = self.operand(fval, materialize=False)
             idx = self.struct_field_indices[struct_name][fname]
-            field_updates.append((idx, ftype, foperand))
+            field_updates.append((idx, ftype, foperand, fval.type))
             filled.add(fname)
 
         if not field_updates:
@@ -4012,7 +4340,12 @@ class LLVMIRCompiler:
 
         field_updates.sort(key=lambda x: x[0])
 
-        for i, (idx, ftype, foperand) in enumerate(field_updates):
+        for i, (idx, ftype, foperand, fval_type) in enumerate(field_updates):
+            lines.extend(
+                self._emit_retain_lines(
+                    f"{res}_f{i}_r", fval_type, foperand
+                )
+            )
             if i == len(field_updates) - 1:
                 lines.append(f"{res} = insertvalue {llvm_type} {current}, {ftype} {foperand}, {idx}")
             else:
@@ -4041,7 +4374,11 @@ class LLVMIRCompiler:
         llvm_type = self.to_llvm_type(base_type)
         ftype = self.to_llvm_type(fval.type)
         foperand = self.operand(fval, materialize=False)
-        return f"{res} = insertvalue {llvm_type} {base}, {ftype} {foperand}, {idx}"
+        lines = self._emit_retain_lines(f"{res}_sf_r", fval.type, foperand)
+        lines.append(
+            f"{res} = insertvalue {llvm_type} {base}, {ftype} {foperand}, {idx}"
+        )
+        return lines
 
     def _emit_tmpl_concat(self, res, parts):
         self.used_c_runtime.add("strlen")
@@ -4334,6 +4671,9 @@ class LLVMIRCompiler:
             if e.type != elem_type:
                 val, box_lines = self._box_union_value(val, elem_type, e.type)
                 lines.extend(box_lines)
+            lines.extend(
+                self._emit_retain_lines(f"{res}_e{i}_r", e.type, val)
+            )
             if i == 0:
                 lines.append(f"store {elem_llvm} {val}, {elem_llvm}* {data}")
                 lines.extend(self._gc_barrier_lines(data, elem_llvm, "gcbli"))
@@ -4377,6 +4717,15 @@ class LLVMIRCompiler:
             idx = SSAValue(idx_cast, "Int64")
             idx_op = idx_cast
             idx_llvm = "i64"
+
+        self._emit_wide_index_guard(
+            res,
+            "lx",
+            idx,
+            lines,
+            "Error: List index out of bounds\n",
+            f"List index on {obj_type}",
+        )
 
         if idx_llvm == "i64":
             idx64 = f"{res}_idx64"
@@ -4433,23 +4782,9 @@ class LLVMIRCompiler:
         lines.append(f"{res} = load {elem_llvm}, {elem_llvm}* {gep}")
         obj = instr.args[0]
         elem_type = obj.type[5:-1]
-        if elem_type.startswith("List["):
-            self.used_gc = True
-            ed = f"{res}_ed"
-            lines.append(f"{ed} = extractvalue {elem_llvm} {res}, 2")
-            lines.append(f"{res}_ed8 = bitcast {self.to_llvm_type(elem_type[5:-1])}* {ed} to i8*")
-            lines.append(f"call void @__threadon_gc_retain(i8* {res}_ed8)")
-        elif elem_type.startswith("Dict["):
-            self.used_gc = True
-            k_ty, v_ty = self._parse_dict_kv_types(elem_type)
-            kd = f"{res}_kd"
-            vd = f"{res}_vd"
-            lines.append(f"{kd} = extractvalue {elem_llvm} {res}, 1")
-            lines.append(f"{vd} = extractvalue {elem_llvm} {res}, 2")
-            lines.append(f"{res}_kd8 = bitcast {self.to_llvm_type(k_ty)}* {kd} to i8*")
-            lines.append(f"{res}_vd8 = bitcast {self.to_llvm_type(v_ty)}* {vd} to i8*")
-            lines.append(f"call void @__threadon_gc_retain(i8* {res}_kd8)")
-            lines.append(f"call void @__threadon_gc_retain(i8* {res}_vd8)")
+        lines.extend(
+            self._emit_retain_lines(f"{res}_get_r", elem_type, res)
+        )
         return lines
 
     def _emit_list_set(self, res, instr):
@@ -4460,6 +4795,10 @@ class LLVMIRCompiler:
         llvm_type = self.to_llvm_type(obj.type)
         obj_op = self.operand(obj)
         self.used_gc = True
+        val_op = self.operand(val, materialize=False)
+        lines.extend(
+            self._emit_retain_lines(f"{res}_set_r", val.type, val_op)
+        )
 
         pred = self._current_label()
         fast = f"{res.lstrip('%')}_setfast"
@@ -4549,7 +4888,14 @@ class LLVMIRCompiler:
         idx = instr.args[1]
         obj_op = self.operand(obj)
         lines = []
-        idx64 = self._emit_idx64_lines(res, "gi", idx, lines)
+        idx64 = self._emit_idx64_lines(
+            res,
+            "gi",
+            idx,
+            lines,
+            "Error: String index out of bounds\n",
+            f"String index on {obj.type}",
+        )
 
         if self.debug_mode:
             self.used_c_runtime.add("exit")
@@ -4694,21 +5040,93 @@ class LLVMIRCompiler:
         lines.append(f"{res} = insertvalue {llvm_type} {v1}, {elem_llvm}* {ndata}, 2")
         return lines
 
-    def _emit_idx64_lines(self, res, tag, idx, lines):
+    def _emit_wide_index_guard(self, res, tag, idx, lines, msg, ctx):
+        """Reject i256 indices that cannot be represented as an i64 offset.
+
+        LLVM truncates i256 to i64 by discarding the high bits.  Without this
+        guard, an index such as 2**64 silently becomes 0 and passes the later
+        bounds check.
+        """
+        if not self.debug_mode or self.to_llvm_type(idx.type) != "i256":
+            return
+        self.used_c_runtime.add("exit")
+        base = res.lstrip("%")
+        idx_op = self.operand(idx, materialize=False)
+        bad = f"{base}_{tag}_wide_bad"
+        ok = f"{base}_{tag}_wide_ok"
+        max_i64 = str((1 << 63) - 1)
+        min_i64 = str(-(1 << 63))
+        if self._is_unsigned(idx.type):
+            too_big = f"{res}_{tag}_wide_big"
+            lines.append(f"{too_big} = icmp ugt i256 {idx_op}, {max_i64}")
+            bad_cond = too_big
+        else:
+            too_big = f"{res}_{tag}_wide_big"
+            too_small = f"{res}_{tag}_wide_small"
+            lines.append(f"{too_big} = icmp sgt i256 {idx_op}, {max_i64}")
+            lines.append(f"{too_small} = icmp slt i256 {idx_op}, {min_i64}")
+            bad_cond = f"{res}_{tag}_wide_badcond"
+            lines.append(f"{bad_cond} = or i1 {too_big}, {too_small}")
+        lines.append(f"br i1 {bad_cond}, label %{bad}, label %{ok}")
+        lines.append(f"{bad}:")
+        msg_global = self._string_global(msg)
+        msg_size = len(msg.encode("utf-8")) + 1
+        ctx_global = self._string_global(ctx)
+        lines.append(
+            f"  %{base}_{tag}_wide_msg = getelementptr inbounds "
+            f"[{msg_size} x i8], [{msg_size} x i8]* {msg_global}, i64 0, i64 0"
+        )
+        lines.append(
+            f"  call void @__threadon_debug_error(i8* %{base}_{tag}_wide_msg, i8* {ctx_global})"
+        )
+        lines.append("  unreachable")
+        lines.append(f"{ok}:")
+        self._advance_label(ok)
+
+    def _emit_idx64_lines(self, res, tag, idx, lines, msg=None, ctx=None):
         if is_union_type(idx.type):
             idx_cast = f"{res}_{tag}_idx_cast"
             lines.extend(self._emit_union_cast_lines(idx_cast, "i64", idx, "Int64"))
             idx = SSAValue(idx_cast, "Int64")
+        self._emit_wide_index_guard(
+            res,
+            tag,
+            idx,
+            lines,
+            msg or "Error: List index out of bounds\n",
+            ctx or f"{tag} index",
+        )
         idx_llvm = self.to_llvm_type(idx.type)
+        idx_op = self.operand(idx)
         idx64 = f"{res}_{tag}_idx64"
+        max_i64 = str((1 << 63) - 1)
+        unsigned = self._is_unsigned(idx.type)
         if idx_llvm == "i64":
-            lines.append(f"{idx64} = add i64 {self.operand(idx)}, 0")
+            if unsigned:
+                # A u64 above INT64_MAX becomes negative when reinterpreted as
+                # i64, which would wrongly trigger negative-index handling.
+                huge = f"{res}_{tag}_idxhuge"
+                lines.append(f"{huge} = icmp ugt i64 {idx_op}, {max_i64}")
+                lines.append(
+                    f"{idx64} = select i1 {huge}, i64 {max_i64}, i64 {idx_op}"
+                )
+            else:
+                lines.append(f"{idx64} = add i64 {idx_op}, 0")
         elif idx_llvm == "i256":
-            lines.append(f"{idx64} = trunc i256 {self.operand(idx)} to i64")
+            if unsigned:
+                huge = f"{res}_{tag}_idxhuge"
+                clamped = f"{res}_{tag}_idxclamped"
+                lines.append(f"{huge} = icmp ugt i256 {idx_op}, {max_i64}")
+                lines.append(
+                    f"{clamped} = select i1 {huge}, i256 {max_i64}, i256 {idx_op}"
+                )
+                lines.append(f"{idx64} = trunc i256 {clamped} to i64")
+            else:
+                lines.append(f"{idx64} = trunc i256 {idx_op} to i64")
         elif idx_llvm in INT_LLVM_BITS:
-            ext = "zext" if self._is_unsigned(idx.type) else "sext"
+            ext = "zext" if unsigned else "sext"
             lines.append(
-                f"{idx64} = {ext} {idx_llvm} {self.operand(idx)} to i64"
+                f"{idx64} = {ext} {idx_llvm} {idx_op} to i64"
             )
         else:
             raise compile_error(
@@ -4776,6 +5194,9 @@ class LLVMIRCompiler:
         new_len = f"{res}_nlen"
         lines.append(f"{new_len} = add i64 {lenv}, 1")
         lines.extend(box_lines)
+        lines.extend(
+            self._emit_retain_lines(f"{res}_app_r", val.type, val_op)
+        )
 
         fast = f"{res.lstrip('%')}_appfast"
         slow = f"{res.lstrip('%')}_appslow"
@@ -4954,6 +5375,9 @@ class LLVMIRCompiler:
         lines.append(f"{cidx} = select i1 {oob}, i64 {lenv}, i64 {lower}")
 
         self.used_gc = True
+        lines.extend(
+            self._emit_retain_lines(f"{res}_ins_r", val.type, val_op)
+        )
         new_len = f"{res}_nlen"
         lines.append(f"{new_len} = add i64 {lenv}, 1")
         size = self._llvm_sizeof(elem_llvm)
@@ -5009,11 +5433,16 @@ class LLVMIRCompiler:
         llvm_type = self.to_llvm_type(obj_type)
         obj_op = self.operand(obj)
         val_op = self.operand(val, materialize=False)
+        box_lines = []
+        if is_union_type(elem_type) and val.type != elem_type:
+            val_op, box_lines = self._box_union_value(
+                val_op, elem_type, val.type
+            )
 
         lenv = f"{res}_len"
         capv = f"{res}_cap"
         data = f"{res}_data"
-        lines = [
+        lines = box_lines + [
             f"{lenv} = extractvalue {llvm_type} {obj_op}, 0",
             f"{capv} = extractvalue {llvm_type} {obj_op}, 1",
             f"{data} = extractvalue {llvm_type} {obj_op}, 2",
@@ -5044,7 +5473,11 @@ class LLVMIRCompiler:
             f"{gep} = getelementptr {elem_llvm}, {elem_llvm}* {data}, i64 {iphi}"
         )
         lines.append(f"{ld} = load {elem_llvm}, {elem_llvm}* {gep}")
-        if elem_type == "String":
+        if is_union_type(elem_type):
+            eq = self._emit_union_eq_lines(
+                lines, f"{res}_flue", elem_type, ld, val_op
+            )
+        elif elem_type == "String":
             self.used_c_runtime.add("strcmp")
             seq = f"{res}_fls"
             lines.append(f"{seq} = call i32 @strcmp(i8* {ld}, i8* {val_op})")
@@ -5189,6 +5622,8 @@ class LLVMIRCompiler:
         for i, (k, v) in enumerate(zip(keys, vals)):
             kval = self.operand(k)
             vval = self.operand(v)
+            lines.extend(self._emit_retain_lines(f"{res}_dik{i}", k.type, kval))
+            lines.extend(self._emit_retain_lines(f"{res}_div{i}", v.type, vval))
             if i == 0:
                 lines.append(f"store {key_llvm} {kval}, {key_llvm}* {keys_data}")
                 lines.extend(self._gc_barrier_lines(keys_data, key_llvm, "gcbdik"))
@@ -5273,6 +5708,9 @@ class LLVMIRCompiler:
             )
             keq = f"{res}_keq"
             lines.append(f"{keq} = icmp eq i32 {eq}, 0")
+        elif key_llvm in FLOAT_LLVM_TYPES:
+            keq = f"{res}_keq"
+            lines.append(f"{keq} = fcmp oeq {key_llvm} {loaded_key}, {key_op}")
         else:
             keq = f"{res}_keq"
             lines.append(f"{keq} = icmp eq {key_llvm} {loaded_key}, {key_op}")
@@ -5289,6 +5727,9 @@ class LLVMIRCompiler:
             f"{vgep} = getelementptr {val_llvm}, {val_llvm}* {vals}, i64 {iphi}"
         )
         lines.append(f"{found_val} = load {val_llvm}, {val_llvm}* {vgep}")
+        lines.extend(
+            self._emit_retain_lines(f"{res}_dget_r", val_type, found_val)
+        )
         lines.append(f"br label %{merge_label}")
         lines.append(f"{notfound_label}:")
 
@@ -5399,6 +5840,9 @@ class LLVMIRCompiler:
             )
             keq = f"{res}_keq"
             lines.append(f"{keq} = icmp eq i32 {seq}, 0")
+        elif key_llvm in FLOAT_LLVM_TYPES:
+            keq = f"{res}_keq"
+            lines.append(f"{keq} = fcmp oeq {key_llvm} {old_loaded}, {key_op}")
         else:
             keq = f"{res}_keq"
             lines.append(f"{keq} = icmp eq {key_llvm} {old_loaded}, {key_op}")
@@ -5448,6 +5892,9 @@ class LLVMIRCompiler:
         )
         ck_val = f"{res}_ckv"
         lines.append(f"{ck_val} = load {key_llvm}, {key_llvm}* {ck_src}")
+        lines.extend(
+            self._emit_retain_lines(self._fresh_reg("dsk"), key_type, ck_val)
+        )
         lines.append(f"store {key_llvm} {ck_val}, {key_llvm}* {ck_dst}")
         lines.extend(self._gc_barrier_lines(ck_dst, key_llvm, "gcbdsk"))
 
@@ -5461,6 +5908,9 @@ class LLVMIRCompiler:
         )
         cv_val = f"{res}_cvv"
         lines.append(f"{cv_val} = load {val_llvm}, {val_llvm}* {cv_src}")
+        lines.extend(
+            self._emit_retain_lines(self._fresh_reg("dsv"), val_type, cv_val)
+        )
         lines.append(f"store {val_llvm} {cv_val}, {val_llvm}* {cv_dst}")
         lines.extend(self._gc_barrier_lines(cv_dst, val_llvm, "gcbdsv"))
 
@@ -5474,11 +5924,17 @@ class LLVMIRCompiler:
         lines.append(
             f"{kgend} = getelementptr {key_llvm}, {key_llvm}* {new_keys}, i64 {iphi_final}"
         )
+        lines.extend(
+            self._emit_retain_lines(self._fresh_reg("dns"), key.type, key_op)
+        )
         lines.append(f"store {key_llvm} {key_op}, {key_llvm}* {kgend}")
         lines.extend(self._gc_barrier_lines(kgend, key_llvm, "gcbdsk"))
         vgend = f"{res}_vgend"
         lines.append(
             f"{vgend} = getelementptr {val_llvm}, {val_llvm}* {new_vals}, i64 {iphi_final}"
+        )
+        lines.extend(
+            self._emit_retain_lines(self._fresh_reg("dnv"), val.type, val_op)
         )
         lines.append(f"store {val_llvm} {val_op}, {val_llvm}* {vgend}")
         lines.extend(self._gc_barrier_lines(vgend, val_llvm, "gcbdsv"))

@@ -103,13 +103,13 @@ def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, 
         raise ThreadonError(error_text(msg)) from e
 
 
-def compile_file(path, importer=None, inline_threshold=0, debug_mode=False, flag_inf=False, test_filter=None):
+def compile_file(path, importer=None, inline_threshold=0, debug_mode=False, flag_inf=False, test_filter=None, force_test_harness=False):
     """Compile a Threadon file (plus its imports) to LLVM IR."""
     path = Path(path)
     importer = importer or Importer()
     importer.add_search_path(path.parent)
     source = path.read_text()
-    if path.name == "test.th":
+    if force_test_harness or path.name == "test.th":
         source = generate_test_harness(source, test_filter=test_filter)
     return compile_source(
         source,

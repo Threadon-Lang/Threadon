@@ -153,6 +153,12 @@ class IROptimizer:
             if op == "mod":
                 if rn == 0:
                     return None
+                if self.debug_mode and not rtype.startswith("UInt"):
+                    lo, _ = self._int_bounds(rtype)
+                    if ln == lo and rn == -1:
+                        # LLVM srem MIN % -1 is undefined, so keep the checked
+                        # runtime path instead of folding it to zero.
+                        return None
                 q = abs(ln) // abs(rn)
                 q = -q if (ln < 0) != (rn < 0) else q
                 return ln - q * rn
@@ -558,17 +564,8 @@ class IROptimizer:
                         instr.args = [left, tmp]
                         changed = True
                         i += 1
-                elif instr.op == "div":
-                    left, right = instr.args
-                    r = self._get_const_value(right)
-                    if r is not None:
-                        n = self._to_number(r)
-                        if n is not None and n != 0:
-                            if isinstance(n, float) or (isinstance(n, int) and 'float' in str(left.type).lower()):
-                                half = self._make_const_instr(1.0 / n, left.type, block, i)
-                                instr.op = "mul"
-                                instr.args = [left, half]
-                                changed = True
+                # Do not turn float division by a constant into multiplication
+                # by its reciprocal: the two operations round differently.
                 i += 1
         return changed
 
@@ -708,7 +705,14 @@ class IROptimizer:
 
                 elif op == "neg":
                     operand = instr.args[0]
-                    if isinstance(operand, SSAValue) and operand.def_instr and operand.def_instr.op == "neg":
+                    # Debug builds check each negation for overflow, so the
+                    # inner negation must stay even when the pair cancels.
+                    if (
+                        not self.debug_mode
+                        and isinstance(operand, SSAValue)
+                        and operand.def_instr
+                        and operand.def_instr.op == "neg"
+                    ):
                         self._replace_value(instr.result, operand.def_instr.args[0])
                         self._remove_instr(block, i)
                         changed = True

@@ -627,7 +627,7 @@ def f() -> Float32
     assert [i.args[0] for i in consts] == [4.0]
 
 
-def test_float_division_to_multiplication():
+def test_float_division_is_not_replaced_by_reciprocal_multiplication():
     module = optimize(
         """
 def f(x: Float32) -> Float32
@@ -637,8 +637,8 @@ def f(x: Float32) -> Float32
     )
     f = module.funcs[0]
     ops = block_ops(f, "entry")
-    assert "div" not in ops
-    assert "mul" in ops
+    assert "div" in ops
+    assert "mul" not in ops
 
 
 def test_if_conversion_guarded_for_multiple_instructions():

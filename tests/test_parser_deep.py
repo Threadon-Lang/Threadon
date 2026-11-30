@@ -248,7 +248,8 @@ def test_for_statement_error_paths():
                "def f() -> Int32\n    for x in C():\n        print(x)\n    return 0\n",
                "missing method 'done()'")
     parse_fail("def f() -> Int32\n    x: String = \"a\"\n"
-               "    for x in [1,2]:\n        print(x)\n    return 0\n",
+               "    xs: List[Int32] = [1,2]\n"
+               "    for x in xs:\n        print(x)\n    return 0\n",
                "cannot reuse it as 'Int32'")
     parse_fail("def f() -> Int32\n    for x in range(1,2:\n"
                "        print(x)\n    return 0\n", "Unmatched '(' in range() call")

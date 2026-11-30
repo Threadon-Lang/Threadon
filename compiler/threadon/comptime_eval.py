@@ -1,3 +1,5 @@
+import math
+
 from .nodes import *
 from .lexer import Token, TokenType
 from .builtins import (
@@ -7,6 +9,7 @@ from .builtins import (
     BUILTIN_SIGS,
     builtin_return_type,
     common_numeric_type,
+    expand_type,
     group_members,
     is_union_type,
     union_members,
@@ -78,8 +81,13 @@ class ComptimeInterpreter:
                 break
             if iterations >= max_iterations:
                 raise ComptimeError("Comptime loop exceeded maximum iterations")
-            for stmt in node.body:
-                self.eval(stmt)
+            try:
+                for stmt in node.body:
+                    self.eval(stmt)
+            except BreakSignal:
+                break
+            except ContinueSignal:
+                pass
             if node.step:
                 for stmt in node.step:
                     self.eval(stmt)
@@ -422,17 +430,48 @@ def eval_comptime(node, struct_defs, func_sigs, class_defs):
         return _cast_to_type(value, node.var_type)
 
 
+def _comptime_int_fits(value, type_name):
+    if type_name.startswith("UInt"):
+        width = int(type_name[4:])
+        return 0 <= value < (1 << width)
+    if type_name.startswith("Int"):
+        width = int(type_name[3:])
+        return -(1 << (width - 1)) <= value < (1 << (width - 1))
+    return False
+
+
 def _cast_to_type(value, target_type):
     if value is None:
         return None
-    if target_type in ("Int8", "Int16", "Int32", "Int64", "Int", "Int256"):
-        return int(value)
-    if target_type in ("UInt8", "UInt16", "UInt32", "UInt64", "UInt256"):
-        return int(value)
-    if target_type in ("Float16", "Float32", "Float64", "Float"):
-        return float(value)
     if target_type == "Bool":
         return bool(value)
     if target_type == "String":
         return str(value)
-    return value
+
+    candidates = expand_type(target_type)
+    if not all(member in ALL_INT_TYPES or member in FLOAT_TYPES for member in candidates):
+        # Unknown/non-numeric types keep the previous pass-through behaviour.
+        return value
+    for member in candidates:
+        if member in ALL_INT_TYPES:
+            if not isinstance(value, (int, float, bool)):
+                continue
+            try:
+                converted = int(value)
+            except (OverflowError, ValueError):
+                continue
+            if _comptime_int_fits(converted, member):
+                return converted
+            continue
+        if member in FLOAT_TYPES:
+            if not isinstance(value, (int, float, bool)):
+                continue
+            try:
+                converted = float(value)
+            except (OverflowError, ValueError):
+                continue
+            if math.isfinite(converted):
+                return converted
+    raise ComptimeError(
+        f"Value {value!r} does not fit comptime type '{target_type}'"
+    )

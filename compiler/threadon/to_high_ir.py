@@ -512,6 +512,51 @@ class SSABuilder:
         self._render_funcs = {}
         self._render_seq = 0
 
+        self.module_var_init_nodes = []
+
+
+    def _type_has_managed(self, t, seen=None):
+        """Whether lowering ``t`` produces GC-backed payloads that need COW."""
+        if not isinstance(t, str):
+            return False
+        if t.startswith("List[") or t.startswith("Dict["):
+            return True
+        if is_union_type(t):
+            return any(
+                self._type_has_managed(m, seen) for m in union_members(t)
+            )
+        if t in self.module.types:
+            if seen is None:
+                seen = set()
+            if t in seen:
+                return False
+            seen.add(t)
+            return any(
+                self._type_has_managed(ft, seen)
+                for ft in self.module.types[t].values()
+            )
+        return False
+
+    def _is_shared_managed(self, value):
+        return (
+            isinstance(value, SSAValue)
+            and self._type_has_managed(value.type)
+            and any(
+                value is existing
+                for env in self.env_stack
+                for existing in env.values()
+            )
+        )
+
+    def _copy_shared(self, value):
+        """Return a separately retained copy when ``value`` has other owners."""
+        if not self._is_shared_managed(value):
+            return value
+        copied = self.new_temp(value.type)
+        self.current_block.add_instr(
+            IRInstr("ref_copy", [value], result=copied)
+        )
+        return copied
 
     def new_temp(self, type_):
         name = f"%t{self.temp_counter}"
@@ -771,6 +816,11 @@ class SSABuilder:
             tn = type(node).__name__
             if tn == "VarDecl":
                 self._register_module_var(node)
+                if (
+                    node.expr is not None
+                    and not isinstance(node.expr, LiteralExpr)
+                ):
+                    self.module_var_init_nodes.append(node)
             elif tn == "ComptimeStmt":
                 self._eval_comptime(node)
             elif tn not in allowed_top:
@@ -780,6 +830,10 @@ class SSABuilder:
                 )
 
         self.module_var_names = {name for name, _, _ in self.module.module_vars}
+        self.module.module_var_inits = [
+            (node.name, node.var_type)
+            for node in self.module_var_init_nodes
+        ]
 
         for node in ast:
             if type(node).__name__ == "StructDef":
@@ -829,10 +883,50 @@ class SSABuilder:
                 for method in node.methods:
                     self.emit_function(method)
 
+        if self.module_var_init_nodes:
+            self.emit_module_var_inits()
+
         if self.module_threads:
             self.emit_module_threads()
 
         return self.module
+
+    def emit_module_var_inits(self):
+        """Emit runtime stores for module variables with non-literal initializers."""
+        f = IRFunction("__threadon_module_vars_init", [], "NoneType")
+        self.module.add_func(f)
+
+        self.current_func = f
+        self.temp_counter = 0
+        self._if_seq = 0
+        self.aliases = {}
+        self.ptr_vars = {}
+        self.ref_vars = set()
+        self.var_types = {}
+        self.loop_stack = []
+
+        entry = IRBlock("entry")
+        f.add_block(entry)
+        self.current_block = entry
+        self.push_env()
+
+        for node in self.module_var_init_nodes:
+            value = self.emit_expr(node.expr)
+            self.current_block.add_instr(
+                IRInstr(
+                    "global_store",
+                    [node.name, value],
+                    result=None,
+                )
+            )
+
+        self.pop_env()
+
+        if self.current_block.terminator is None:
+            self.current_block.set_terminator(IRInstr("ret_void", []))
+
+        self.current_func = None
+        self.current_block = None
 
     def _register_module_var(self, node):
         # node is VarDecl at module level
@@ -1184,6 +1278,12 @@ class SSABuilder:
             and expr.method in ("append", "pop", "insert", "remove")
         )
 
+    def _mutator_root(self, expr):
+        """Return the assignable receiver at the start of a mutator chain."""
+        while self._is_list_mutator(expr):
+            expr = expr.obj
+        return expr
+
     def emit_expr_stmt(self, expr):
         if (
             isinstance(expr, CallExpr)
@@ -1195,7 +1295,7 @@ class SSABuilder:
             return
         if self._is_list_mutator(expr):
             new_val = self.emit_expr(expr)
-            return self.assign_into(expr.obj, new_val)
+            return self.assign_into(self._mutator_root(expr), new_val)
         if isinstance(expr, MethodCallExpr) and expr.method == "__setitem__":
             # Classes have value semantics: the method returns the modified
             # object, which must be written back into the indexed receiver.
@@ -1439,9 +1539,10 @@ class SSABuilder:
         parent_func.add_block(after_block)
 
         cond_val = self.emit_expr(node.condition)
+        cond_end = self.current_block
 
-        if parent_block.terminator is None:
-            parent_block.set_terminator(
+        if cond_end.terminator is None:
+            cond_end.set_terminator(
                 IRInstr(
                     "cond_br",
                     [
@@ -1560,14 +1661,7 @@ class SSABuilder:
         ):
             rhs = self._wrap_union(rhs, node.var_type)
 
-        if (
-            isinstance(rhs, SSAValue)
-            and (rhs.type.startswith("List[") or rhs.type.startswith("Dict["))
-            and any(v is rhs for env in self.env_stack for v in env.values())
-        ):
-            dest = self.new_temp(rhs.type)
-            self.current_block.add_instr(IRInstr("ref_copy", [rhs], result=dest))
-            rhs = dest
+        rhs = self._copy_shared(rhs)
 
         if node.name in self.ref_vars:
             self._promote_to_alloca(
@@ -1666,14 +1760,7 @@ class SSABuilder:
         ):
             rhs = self._wrap_union(rhs, var_type)
 
-        if (
-            isinstance(rhs, SSAValue)
-            and (rhs.type.startswith("List[") or rhs.type.startswith("Dict["))
-            and any(v is rhs for env in self.env_stack for v in env.values())
-        ):
-            dest = self.new_temp(rhs.type)
-            self.current_block.add_instr(IRInstr("ref_copy", [rhs], result=dest))
-            rhs = dest
+        rhs = self._copy_shared(rhs)
 
         self.set_var(
             node.name,
@@ -1774,8 +1861,8 @@ class SSABuilder:
         return value
 
     def emit_field_assign(self, node):
-        rhs = self.emit_expr(
-            node.expr
+        rhs = self._copy_shared(
+            self.emit_expr(node.expr)
         )
 
         base = self.get_var(
@@ -1966,9 +2053,10 @@ class SSABuilder:
             cond_val = self.emit_expr(
                 cond
             )
+            cond_end = self.current_block
 
-            if cb.terminator is None:
-                cb.set_terminator(
+            if cond_end.terminator is None:
+                cond_end.set_terminator(
                     IRInstr(
                         "cond_br",
                         [
@@ -2283,9 +2371,10 @@ class SSABuilder:
         cond_val = self.emit_expr(
             node.condition
         )
+        cond_end = self.current_block
 
-        if cond_block.terminator is None:
-            cond_block.set_terminator(
+        if cond_end.terminator is None:
+            cond_end.set_terminator(
                 IRInstr(
                     "cond_br",
                     [
@@ -2731,7 +2820,7 @@ class SSABuilder:
         elif t == "ExprStmt":
             if self._is_list_mutator(stmt.expr):
                 self._collect_target_names(
-                    stmt.expr.obj,
+                    self._mutator_root(stmt.expr),
                     out,
                 )
 
@@ -2912,6 +3001,26 @@ class SSABuilder:
 
         return self._emit_t_string(node)
 
+    def _expr_struct_key(self, expr):
+        """Stable, structure-sensitive key for an interpolation expression."""
+        if expr is None or isinstance(expr, (str, int, float, bool)):
+            return (type(expr).__name__, expr)
+        if type(expr).__name__ == "VarExpr":
+            # Captured variables are passed separately to the renderer, so
+            # their names must not create distinct render functions.
+            return ("VarExpr",)
+        if isinstance(expr, (list, tuple)):
+            return tuple(self._expr_struct_key(e) for e in expr)
+        if hasattr(expr, "__dataclass_fields__"):
+            return (
+                type(expr).__name__,
+                tuple(
+                    (field, self._expr_struct_key(getattr(expr, field)))
+                    for field in expr.__dataclass_fields__
+                ),
+            )
+        return (type(expr).__name__, repr(expr))
+
     def _emit_t_string(self, node):
         captures = []
 
@@ -2940,7 +3049,7 @@ class SSABuilder:
             tuple(
                 (
                     kind,
-                    val if kind == "lit" else type(val).__name__,
+                    val if kind == "lit" else self._expr_struct_key(val),
                 )
                 for kind, val in node.parts
             ),
@@ -3270,6 +3379,65 @@ class SSABuilder:
 
         return d
 
+    def _emit_short_circuit_expr(self, expr):
+        """Emit ``and``/``or`` with a conditional branch around the RHS."""
+        left = self.emit_expr(expr.left)
+        if left.type != "Bool":
+            raise compile_error(
+                f"operator '{expr.op}' is not supported for "
+                f"'{left.type}' and '{getattr(expr.right, 'type', 'Unknown')}'",
+                line=getattr(expr, "lineno", None),
+            )
+
+        left_block = self.current_block
+        seq = self.temp_counter
+        rhs_block = IRBlock(f"boolrhs{seq}")
+        merge_block = IRBlock(f"boolmerge{seq}")
+        self.current_func.add_block(rhs_block)
+        self.current_func.add_block(merge_block)
+
+        if expr.op == "and":
+            true_target = rhs_block.label
+            false_target = merge_block.label
+        else:
+            true_target = merge_block.label
+            false_target = rhs_block.label
+
+        left_block.set_terminator(
+            IRInstr(
+                "cond_br",
+                [left, true_target, false_target],
+            )
+        )
+
+        self.current_block = rhs_block
+        right = self.emit_expr(expr.right)
+        if right.type != "Bool":
+            raise compile_error(
+                f"operator '{expr.op}' is not supported for "
+                f"'{left.type}' and '{right.type}'",
+                line=getattr(expr, "lineno", None),
+            )
+
+        rhs_end = self.current_block
+        if rhs_end.terminator is None:
+            rhs_end.set_terminator(
+                IRInstr("br", [merge_block.label])
+            )
+
+        self.current_block = merge_block
+        result = self.new_temp("Bool")
+        merge_block.add_instr(
+            IRPhi(
+                result,
+                [
+                    (left_block.label, left),
+                    (rhs_end.label, right),
+                ],
+            )
+        )
+        return result
+
     def emit_expr(self, expr):
         if isinstance(expr, LiteralExpr):
             t = expr.type
@@ -3377,6 +3545,9 @@ class SSABuilder:
             return v
 
         if isinstance(expr, BinaryExpr):
+            if expr.op in ("and", "or"):
+                return self._emit_short_circuit_expr(expr)
+
             left = self.emit_expr(
                 expr.left
             )
@@ -3497,7 +3668,7 @@ class SSABuilder:
                 for a in args:
                     if (
                         isinstance(a, SSAValue)
-                        and (a.type.startswith("List[") or a.type.startswith("Dict["))
+                        and self._type_has_managed(a.type)
                     ):
                         copied = self.new_temp(a.type)
                         self.current_block.add_instr(
@@ -3564,7 +3735,7 @@ class SSABuilder:
             ):
                 args.append(fname)
                 args.append(
-                    self.emit_expr(fexpr)
+                    self._copy_shared(self.emit_expr(fexpr))
                 )
 
             v = self.new_temp(

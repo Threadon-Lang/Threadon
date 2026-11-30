@@ -1703,8 +1703,10 @@ def run() -> Int32
 def test_for_list_desugars_to_index_loop():
     ast = parse_ok(
         """
+xs: List[Int32] = [1, 2, 3]
+
 def run() -> Int32
-    for i in [1, 2, 3]:
+    for i in xs:
         print(i)
     return 0
 """

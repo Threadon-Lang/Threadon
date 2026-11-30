@@ -1000,7 +1000,8 @@ def test_for_list_loop_index_and_len():
     module = build_module(
         """
 def run() -> Int32
-    for i in [1, 2, 3]:
+    xs: List[Int32] = [1, 2, 3]
+    for i in xs:
         print(i)
     return 0
 """

@@ -1539,8 +1539,10 @@ def test_for_loop_over_list():
 
 def test_for_loop_over_list_literal():
     assert_for_output(
-        """def main() -> Int32
-    for s in ["a", "b", "c"]:
+        """words: List[String] = ["a", "b", "c"]
+
+def main() -> Int32
+    for s in words:
         print(s)
     return 0
 """,
@@ -1589,9 +1591,12 @@ def test_for_loop_list_accumulates_with_dict_value():
 
 def test_for_loop_list_nested():
     assert_for_output(
-        """def main() -> Int32
-    for i in [1, 2]:
-        for j in ["x", "y"]:
+        """xs: List[Int32] = [1, 2]
+ys: List[String] = ["x", "y"]
+
+def main() -> Int32
+    for i in xs:
+        for j in ys:
             print(i, j)
     return 0
 """,

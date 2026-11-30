@@ -1,6 +1,9 @@
+from dataclasses import fields, is_dataclass
+
 from .builtins import BUILTIN_SIGS
 from .errors import abort, report_warning
-from .nodes import RefExpr
+from .lexer import Token
+from .nodes import LiteralExpr, RefExpr
 
 
 def iter_functions(ast):
@@ -721,6 +724,23 @@ class MissingReturnChecker:
         if not self.block_returns(func.body):
             self.error(f"Function '{func.name}' does not return on all paths")
 
+    def _has_break(self, stmts):
+        """Whether ``break`` can leave the loop owning this statement list."""
+        for stmt in stmts:
+            t = type(stmt).__name__
+            if t == "BreakStmt":
+                return True
+            if t == "IfStmt":
+                if self._has_break(stmt.body):
+                    return True
+                for _, body in stmt.elif_blocks:
+                    if self._has_break(body):
+                        return True
+                if stmt.else_body and self._has_break(stmt.else_body):
+                    return True
+            # A break inside a nested loop belongs to that loop, not this one.
+        return False
+
     def block_returns(self, stmts):
 
 
@@ -752,7 +772,11 @@ class MissingReturnChecker:
                     and str(getattr(condition.value, "value", condition.value)).lower()
                     == "true"
                 )
-                if is_true and self.block_returns(stmt.body):
+                if (
+                    is_true
+                    and not self._has_break(stmt.body)
+                    and self.block_returns(stmt.body)
+                ):
                     return True
 
             if t == "ThreadNode":
@@ -1088,6 +1112,63 @@ class EntryPointChecker:
                 )
 
 
+class LiteralRangeChecker:
+    """Reject untyped integer literals that do not fit their default Int32 type.
+
+    Typed literals are adapted by the parser before checking.  A literal used
+    without a target type stays an ``Int32`` and must be rejected rather than
+    silently wrapping in codegen.
+    """
+
+    def check(self, ast):
+        self._seen = set()
+        for node in ast:
+            self._visit(node)
+
+    def _visit(self, node):
+        if node is None or isinstance(node, (str, int, float, bool, Token)):
+            return
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                self._visit(item)
+            return
+        if type(node).__name__ == "UnaryExpr" and node.op in ("+", "-"):
+            inner = node.expr
+            if (
+                isinstance(inner, LiteralExpr)
+                and inner.type == "Int32"
+                and isinstance(inner.value.value, str)
+            ):
+                value = int(inner.value.value)
+                if node.op == "-":
+                    value = -value
+                if not -(1 << 31) <= value < (1 << 31):
+                    token = inner.value
+                    abort(
+                        f"Integer literal {value} out of range for type 'Int32'",
+                        line=token.line,
+                        col=token.col,
+                    )
+                return
+        if isinstance(node, LiteralExpr):
+            if node.type == "Int32" and isinstance(node.value.value, str):
+                value = int(node.value.value)
+                if not -(1 << 31) <= value < (1 << 31):
+                    token = node.value
+                    abort(
+                        f"Integer literal {value} out of range for type 'Int32'",
+                        line=token.line,
+                        col=token.col,
+                    )
+            return
+        if is_dataclass(node):
+            if id(node) in self._seen:
+                return
+            self._seen.add(id(node))
+            for f in fields(node):
+                self._visit(getattr(node, f.name, None))
+
+
 class CombinedChecker:
     def __init__(self):
         self.unreachable_checker = UnreachableChecker()
@@ -1100,6 +1181,7 @@ class CombinedChecker:
         self.purity_checker = PurityChecker()
 
     def run_all(self, ast, native_functions=None, global_vars=None):
+        LiteralRangeChecker().check(ast)
         EntryPointChecker().check(ast)
         self.duplicate_checker.check(ast)
         self.shadow_checker.check(ast)

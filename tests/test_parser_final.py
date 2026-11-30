@@ -89,7 +89,7 @@ def literal(value, type_="Int32"):
 # --- parse() / auto-import ---------------------------------------------------
 
 def test_module_level_for_loop_extends_ast():
-    ast = parse("for x in [1, 2]:\n    print(x)\n")
+    ast = parse("xs: List[Int32] = [1, 2]\nfor x in xs:\n    print(x)\n")
     assert ast and type(ast[0]).__name__ == "VarDecl"
 
 
@@ -312,7 +312,8 @@ def test_class_iterator_rejects_reused_variable_with_wrong_type():
 
 def test_sequence_iterator_name_collision_bumps_sequence():
     ast = parse("def f() -> Int32\n    _it0: Int32 = 0\n"
-                "    for x in [1,2]:\n        print(x)\n    return 0\n")
+                "    xs: List[Int32] = [1,2]\n"
+                "    for x in xs:\n        print(x)\n    return 0\n")
     func = next(n for n in ast if type(n).__name__ == "FunctionDef")
     names = [n.name for n in func.body if type(n).__name__ == "VarDecl"]
     assert "_it1" in names and "_ix1" in names

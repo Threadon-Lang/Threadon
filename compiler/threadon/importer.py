@@ -262,9 +262,15 @@ def parse_manifest(text, path):
             if class_name not in man.classes:
                 man.classes[class_name] = {"init_args": [], "methods": []}
             if parts[2] == "init":
+                for arg in parts[3:]:
+                    parse_type(arg, path)
                 man.classes[class_name]["init_args"] = parts[3:]
             elif parts[2] == "method":
-                if len(parts) < 5 or "->" not in parts:
+                if (
+                    len(parts) < 6
+                    or "->" not in parts
+                    or parts.index("->") != len(parts) - 2
+                ):
                     raise ImporterError(
                         f"Manifest '{path}': 'class' method needs: "
                         "method <name> [ArgType ...] -> RetType"
@@ -273,6 +279,9 @@ def parse_manifest(text, path):
                 arrow_idx = parts.index("->")
                 arg_types = parts[4:arrow_idx]
                 ret_type = parts[arrow_idx + 1]
+                for arg in arg_types:
+                    parse_type(arg, path)
+                parse_type(ret_type, path)
                 man.classes[class_name]["methods"].append(
                     (method_name, arg_types, ret_type)
                 )
@@ -395,6 +404,26 @@ def expand_native_flags(module):
     return flags, links
 
 
+def native_link_flags(links):
+    """Turn manifest ``link`` entries into compiler link arguments.
+
+    Flag-like tokens and path-like tokens are passed through verbatim; bare
+    names become ``-lNAME``.
+    """
+    flags = []
+    for link in links or []:
+        if (
+            link.startswith("-")
+            or os.path.isabs(link)
+            or link.startswith(("./", "../", "~"))
+            or "/" in link
+        ):
+            flags.append(link)
+        else:
+            flags.append(f"-l{link}")
+    return flags
+
+
 def build_native(module):
     tc = module.toolchain
     env = os.environ.copy()
@@ -418,12 +447,7 @@ def build_native(module):
         cmd = [tc.compiler] + tc.object_args + includes + module.flags + [str(src), "-o", str(obj)]
         subprocess.check_call(cmd, env=env)
         objects.append(str(obj))
-    link_flags = []
-    for lib in module.links:
-        if lib.startswith("-"):
-            link_flags.append(lib)
-        else:
-            link_flags.append(f"-l{lib}")
+    link_flags = native_link_flags(module.links)
 
     out = Path(module.manifest_dir) / f"{module.name}.so"
     cmd = [tc.compiler] + tc.shared_args + objects + libs + link_flags + ["-o", str(out)]
@@ -471,10 +495,8 @@ class Importer:
             )
         return man
 
-    def find_source(self, name):
-        if name in self.sources:
-            return self.sources[name]
-
+    def _find_source_path(self, name):
+        """Path of the Threadon source that ``find_source`` would read."""
         rel = Path(*name.split("."))
         plain = rel.with_suffix(MODULE_EXTENSION)
 
@@ -489,15 +511,20 @@ class Importer:
                     return None
                 source_name = man.source or f"{name.split('.')[-1]}.th"
                 source_path = manifest_path.parent / source_name
-                if source_path.is_file():
-                    return source_path.read_text()
-                return None
+                return source_path if source_path.is_file() else None
 
             path = base / plain
             if path.is_file():
-                return path.read_text()
+                return path
 
         return None
+
+    def find_source(self, name):
+        if name in self.sources:
+            return self.sources[name]
+
+        source_path = self._find_source_path(name)
+        return source_path.read_text() if source_path is not None else None
 
     def _generate_python_wrapper(self, name, man, manifest_path):
         pyfile = manifest_path.parent / man.source
@@ -1071,15 +1098,19 @@ class Importer:
             chain = " -> ".join(self._loading + [name])
             raise ImporterError(f"Circular import detected: {chain}")
 
+        # Resolve source first so a plain module in an early search path wins
+        # over a native manifest in a later one. Native modules have no
+        # Threadon source, so find_source() returns None for them.
+        source = self.find_source(name)
+        source_path = self._find_source_path(name)
         manifest_path = self._find_manifest_path(name)
         man = self._load_manifest(name) if manifest_path is not None else None
 
-        if man is not None and man.lang != "threadon":
+        if source is None and man is not None and man.lang != "threadon":
             module = self._build_native_module(name, man, manifest_path)
             self.cache[name] = module
             return module
 
-        source = self.find_source(name)
         if source is None:
             raise ImporterError(
                 f"Module '{name}' not found"
@@ -1110,7 +1141,12 @@ class Importer:
             node.name for node in ast if type(node).__name__ == "VarDecl"
         }
 
-        if man is not None:
+        if (
+            man is not None
+            and source_path is not None
+            and manifest_path is not None
+            and source_path.parent == manifest_path.parent
+        ):
             module.manifest_dir = manifest_path.parent
             module.lang = man.lang
             module.flags = list(man.flags)

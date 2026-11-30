@@ -412,6 +412,55 @@ class Parser:
                 return scope[name]
         self.give_error(f"Unknown variable '{name}'")
 
+    def _find_var(self, name):
+        """Return a variable's type from any enclosing scope, or None."""
+        for scope in reversed(self.scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def _snapshot_import_aliases(self):
+        return (
+            dict(self.func_import_aliases),
+            dict(self.struct_import_aliases),
+            dict(self.class_import_aliases),
+            dict(self.module_aliases),
+            dict(self.lazy_imports),
+            set(self.auto_func_aliases),
+            set(self.auto_struct_aliases),
+            set(self.auto_class_aliases),
+        )
+
+    def _restore_import_aliases(self, snapshot, protected=()):
+        (
+            func_aliases,
+            struct_aliases,
+            class_aliases,
+            module_aliases,
+            lazy_imports,
+            auto_func,
+            auto_struct,
+            auto_class,
+        ) = snapshot
+        protected = set(protected)
+
+        def merge(current, saved):
+            result = dict(saved)
+            for name in protected:
+                result.pop(name, None)
+                if name in current:
+                    result[name] = current[name]
+            return result
+
+        self.func_import_aliases = merge(self.func_import_aliases, func_aliases)
+        self.struct_import_aliases = merge(self.struct_import_aliases, struct_aliases)
+        self.class_import_aliases = merge(self.class_import_aliases, class_aliases)
+        self.module_aliases = merge(self.module_aliases, module_aliases)
+        self.lazy_imports = merge(self.lazy_imports, lazy_imports)
+        self.auto_func_aliases = auto_func - protected
+        self.auto_struct_aliases = auto_struct - protected
+        self.auto_class_aliases = auto_class - protected
+
     def _lookup_declared(self, name):
         for stack in reversed(self.var_declared_stack):
             if name in stack:
@@ -433,6 +482,8 @@ class Parser:
             return self.parse_import()
 
         if first in (TokenType.DEF, TokenType.PUREDEF):
+            if self._in_function:
+                self.give_error("Nested function definitions are not allowed")
             return self.parse_function()
 
         if first == TokenType.RETURN:
@@ -1434,6 +1485,7 @@ class Parser:
 
         _prev_in_function = self._in_function
         self._in_function = True
+        saved_aliases = self._snapshot_import_aliases()
         self.push_scope()
         for pname, ptype, _ in params:
             self.declare_var(pname, ptype)
@@ -1450,7 +1502,9 @@ class Parser:
 
         func_body = self.parse_block(parent_indent)
 
-        self.pop_scope()
+        self.pop_scope()  # body scope opened by parse_block
+        self.pop_scope()  # parameter scope
+        self._restore_import_aliases(saved_aliases, protected=set(saved_aliases[4]))
         self._in_function = _prev_in_function
         self.return_type = None
         self._in_init = False
@@ -1824,7 +1878,17 @@ class Parser:
             common = set(branch_scopes[0])
             for s in branch_scopes[1:]:
                 common &= set(s)
-            for name in common:
+            # ``scopes`` holds the narrowed type after each branch, while
+            # ``var_declared_stack`` holds the declared type. Union-narrowed
+            # branches may differ in the former but must agree in the latter.
+            declared = self.var_declared_stack[-len(branch_scopes):]
+            for name in sorted(common):
+                types = sorted({str(s.get(name)) for s in declared})
+                if len(types) > 1:
+                    self.give_error(
+                        f"Variable '{name}' has conflicting types in "
+                        f"if/elif/else branches: {', '.join(types)}"
+                    )
                 self.scopes[-1][name] = branch_scopes[0][name]
 
         for bm in branch_modified:
@@ -1918,7 +1982,10 @@ class Parser:
 
         saved_loop_depth = self._loop_depth
         self._loop_depth = 0
+        saved_aliases = self._snapshot_import_aliases()
         body = self.parse_block(parent_indent)
+        self.pop_scope()  # body scope opened by parse_block
+        self._restore_import_aliases(saved_aliases, protected=set(saved_aliases[4]))
         self._loop_depth = saved_loop_depth
 
         return ThreadNode(
@@ -2039,6 +2106,14 @@ class Parser:
         iter_tokens = tokens[3:-1]
 
         iterable = self.parse_expr(iter_tokens)
+        if (
+            type(iterable).__name__ == "ListLiteralExpr"
+            and getattr(iterable, "type", None) is None
+        ):
+            self.give_error(
+                "List literal in 'for' needs an explicit type annotation; "
+                "declare the list first, e.g. 'xs: List[Int32] = [1, 2, 3]'"
+            )
         iter_type = self.detect_expr_type(iterable)
 
         if is_list_type(iter_type):
@@ -2080,9 +2155,9 @@ class Parser:
                 break
             seq += 1
 
-        reuse_var = var_name in self.scopes[-1]
+        existing = self._find_var(var_name)
+        reuse_var = existing is not None
         if reuse_var:
-            existing = self.scopes[-1][var_name]
             if existing != elt_type:
                 self.give_error(
                     f"Loop variable '{var_name}' already exists with type "
@@ -2141,9 +2216,9 @@ class Parser:
                 break
             seq += 1
 
-        reuse_var = var_name in self.scopes[-1]
+        existing = self._find_var(var_name)
+        reuse_var = existing is not None
         if reuse_var:
-            existing = self.scopes[-1][var_name]
             if existing != elt_type:
                 self.give_error(
                     f"Loop variable '{var_name}' already exists with type "
@@ -2402,13 +2477,16 @@ class Parser:
 
         self.current_function = func_name_q
         self._in_function = True
+        saved_aliases = self._snapshot_import_aliases()
         self.push_scope()
         for pname, ptype, _ in params:
             self.declare_var(pname, ptype)
 
         self.return_type = return_type
         func_body = self.parse_block(parent_indent)
-        self.pop_scope()
+        self.pop_scope()  # body scope opened by parse_block
+        self.pop_scope()  # parameter scope
+        self._restore_import_aliases(saved_aliases, protected=set(saved_aliases[4]))
         self._in_function = False
         self.current_function = None
         self.return_type = None
@@ -2533,9 +2611,17 @@ class Parser:
             for k, tok in enumerate(ts):
                 if k < start:
                     continue
-                if tok.type in (TokenType.LPAREN, TokenType.LBRACKET):
+                if tok.type in (
+                    TokenType.LPAREN,
+                    TokenType.LBRACKET,
+                    TokenType.LBRACE,
+                ):
                     depth += 1
-                elif tok.type in (TokenType.RPAREN, TokenType.RBRACKET):
+                elif tok.type in (
+                    TokenType.RPAREN,
+                    TokenType.RBRACKET,
+                    TokenType.RBRACE,
+                ):
                     depth -= 1
                 elif depth == 0 and tok.type in op_types:
                     if last or idx is None:
@@ -2666,9 +2752,17 @@ class Parser:
             current = []
             depth = 0
             for tok in inner:
-                if tok.type in (TokenType.LBRACKET, TokenType.LPAREN):
+                if tok.type in (
+                    TokenType.LBRACKET,
+                    TokenType.LPAREN,
+                    TokenType.LBRACE,
+                ):
                     depth += 1
-                elif tok.type in (TokenType.RBRACKET, TokenType.RPAREN):
+                elif tok.type in (
+                    TokenType.RBRACKET,
+                    TokenType.RPAREN,
+                    TokenType.RBRACE,
+                ):
                     depth -= 1
                 if tok.type == TokenType.COMMA and depth == 0:
                     if not current:
@@ -2741,6 +2835,7 @@ class Parser:
                 keys.append(self.parse_expr(key_tokens))
                 values.append(self.parse_expr(val_tokens))
 
+            keys, values = self._dedupe_dict_literal(keys, values)
             return DictLiteralExpr(keys, values), ts[end + 1:]
 
         def index_postfix(ts):
@@ -2955,8 +3050,8 @@ class Parser:
                 return
             for elem in expr.elements:
                 et = self.detect_expr_type(elem)
-                if et != elem_type and not self._check_assign(
-                    elem, et, elem_type, "List element"
+                if et != elem_type and not self._try_adapt_literal_inner(
+                    elem, et, elem_type, promote_num=True
                 ):
                     self.give_error(
                         f"List element expects type {elem_type}, got {et}"
@@ -2984,6 +3079,28 @@ class Parser:
                         f"Dict value expects type {val_type}, got {vt}"
                     )
             expr.type = container_type
+
+    def _dedupe_dict_literal(self, keys, values):
+        """Keep only the last value for each compile-time constant key."""
+        seen = {}
+        out_keys = []
+        out_values = []
+        for key, value in zip(keys, values):
+            marker = None
+            if type(key).__name__ == "LiteralExpr":
+                token = key.value
+                marker = (
+                    getattr(token, "type", None),
+                    str(getattr(token, "value", None)),
+                )
+            if marker is not None and marker in seen:
+                out_values[seen[marker]] = value
+                continue
+            if marker is not None:
+                seen[marker] = len(out_keys)
+            out_keys.append(key)
+            out_values.append(value)
+        return out_keys, out_values
 
     def _coerce_empty_container(self, expr, container_type):
         name = type(expr).__name__
@@ -3075,8 +3192,19 @@ class Parser:
                 )
             dict_expr = self._coerce_empty_container(star_kwargs[0], kw_spec[1])
         elif kw_spec is not None:
+            dict_keys, dict_values = self._dedupe_dict_literal(
+                dict_keys, dict_values
+            )
             dict_expr = DictLiteralExpr(dict_keys, dict_values)
-            dict_expr.type = kw_spec[1]
+            if not self._try_adapt_literal(
+                dict_expr, "Dict[Unknown,Unknown]", kw_spec[1]
+            ):
+                kv = self._dict_parse_inner(kw_spec[1])
+                want = kv[1] if kv else kw_spec[1]
+                self.give_error(
+                    f"{label} keyword argument value expects type "
+                    f"{want}, got incompatible type"
+                )
         else:
             dict_expr = None
 
@@ -3880,6 +4008,10 @@ class Parser:
                 )
             if value_type in members:
                 return True
+            # An integer literal may fit a narrower union member (or promote
+            # to a float member when the caller allowed numeric promotion).
+            if self._try_adapt_literal(expr, value_type, target_type):
+                return True
             self.give_error(
                 f"{what} expects type {target_type}, got {value_type}"
             )
@@ -3895,8 +4027,6 @@ class Parser:
             return True
         if self._check_assign(expr, value_type, target_type, what):
             return True
-        if is_union_type(target_type):
-            return False
         return self._try_adapt_literal(expr, value_type, target_type)
 
     def _is_const_expr(self, e):
@@ -3993,12 +4123,39 @@ class Parser:
                 if not self._int_fits(val, new_type):
                     self.give_error(f"Integer literal {val} out of range for type '{new_type}'")
                 e.type = new_type
+            elif e.type in self._INT_TYPES and new_type in self._FLOAT_TYPES:
+                e.value.value = repr(float(int(e.value.value)))
+                e.type = new_type
             elif e.type in self._FLOAT_TYPES and new_type in self._FLOAT_TYPES:
                 e.type = new_type
         elif t == "BinaryExpr":
             self._set_expr_type(e.left, new_type)
             self._set_expr_type(e.right, new_type)
         elif t == "UnaryExpr":
+            # A signed minimum (for example ``-128`` for Int8) is parsed as
+            # ``-(128)``.  Checking the positive magnitude against the target
+            # rejects a perfectly valid value, and emitting a runtime negate
+            # of the wrapped minimum can trigger a debug overflow check.  For
+            # constant unary +/-, fold the value into the literal itself and
+            # keep the unary node as a neutral ``+`` operation.
+            if (
+                e.op in ("+", "-")
+                and new_type in self._INT_TYPES
+                and self._is_const_int_expr(e)
+            ):
+                folded = self._const_eval(e)
+                if folded is not None:
+                    val, _ = folded
+                    if self._int_fits(val, new_type):
+                        inner = e.expr
+                        if (
+                            type(inner).__name__ == "LiteralExpr"
+                            and inner.type in self._INT_TYPES
+                        ):
+                            inner.value.value = str(val)
+                            inner.type = new_type
+                            e.op = "+"
+                            return
             self._set_expr_type(e.expr, new_type)
     def _dict_parse_inner(self, dict_type):
         """Parse 'Dict[K,V]' into (K, V) or return None."""
@@ -4025,6 +4182,38 @@ class Parser:
     def _try_adapt_literal_inner(self, node, node_type, want_type, promote_num=False):
         if node_type == want_type:
             return True
+        if is_union_type(want_type):
+            members = union_members(want_type)
+            if node_type in members:
+                return True
+            candidate = None
+            if node_type in self._INT_TYPES:
+                candidates = [
+                    m for m in members
+                    if m in self._INT_TYPES
+                    and self._is_const_int_expr(node)
+                    and self._int_fits(self._const_eval(node)[0], m)
+                ]
+                if promote_num and not candidates:
+                    candidates = [
+                        m for m in members
+                        if m in self._FLOAT_TYPES
+                        and self._is_const_int_expr(node)
+                    ]
+                if candidates:
+                    candidate = candidates[0]
+            elif node_type in self._FLOAT_TYPES:
+                candidates = [m for m in members if m in self._FLOAT_TYPES]
+                if candidates:
+                    candidate = candidates[0]
+            elif node_type in ("Bool", "String", "NoneType"):
+                if node_type in members:
+                    candidate = node_type
+            if candidate is not None:
+                return self._try_adapt_literal_inner(
+                    node, node_type, candidate, promote_num=promote_num
+                )
+            return False
         if (
             isinstance(node_type, str)
             and node_type.startswith("List[")
@@ -4037,8 +4226,8 @@ class Parser:
             if is_union_type(dst_elem):
                 for elem in node.elements:
                     et = self.detect_expr_type(elem)
-                    if et != dst_elem and not self._check_assign(
-                        elem, et, dst_elem, "List element"
+                    if et != dst_elem and not self._try_adapt_literal_inner(
+                        elem, et, dst_elem, promote_num=True
                     ):
                         return False
                 node.type = want_type
@@ -4124,9 +4313,17 @@ class Parser:
             depth = 0
             while i < len(tokens):
                 tok = tokens[i]
-                if tok.type in (TokenType.LBRACKET, TokenType.LPAREN):
+                if tok.type in (
+                    TokenType.LBRACKET,
+                    TokenType.LPAREN,
+                    TokenType.LBRACE,
+                ):
                     depth += 1
-                elif tok.type in (TokenType.RBRACKET, TokenType.RPAREN):
+                elif tok.type in (
+                    TokenType.RBRACKET,
+                    TokenType.RPAREN,
+                    TokenType.RBRACE,
+                ):
                     depth -= 1
                 if tok.type == TokenType.COMMA and depth == 0:
                     break
@@ -4213,9 +4410,12 @@ class Parser:
         if not self._is_valid_type(rhs_type):
             self.give_error(f"Unknown type '{rhs_type}'")
         if ftype != rhs_type:
-            self.give_error(
-                f"Field '{name}.{field}' expects type {ftype}, got {rhs_type}"
-            )
+            if not self._check_assign(
+                rhs, rhs_type, ftype, f"Field '{name}.{field}'"
+            ) and not self._try_adapt_literal(rhs, rhs_type, ftype):
+                self.give_error(
+                    f"Field '{name}.{field}' expects type {ftype}, got {rhs_type}"
+                )
 
         return FieldAssign(name, field, rhs)
 
