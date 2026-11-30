@@ -549,7 +549,9 @@ def _project_importer(config, includes):
 
 def _compile_project_source(config, source, includes, options, test_filter=None):
     """Compile (or reuse cached) LLVM IR for a project source file."""
-    key = project.compile_key([source, *includes], options)
+    # ``compile_file`` also searches the source file's own directory for
+    # imports, so changes to sibling modules must invalidate the IR cache.
+    key = project.compile_key([Path(source).parent, *includes], options)
     cached_llvm = project.load_compile_cache(config.root, config.name, key)
     importer = _project_importer(config, includes)
     if cached_llvm is not None:
@@ -594,9 +596,12 @@ def _run_project_llvm(llvm, importer, from_cache):
 def _project_main(argv):
     """Dispatch ``threadon <project-command>`` before the compiler CLI."""
     command = argv[0]
-    args = _project_command_parser(command).parse_args(argv[1:])
+    parser = _project_command_parser(command)
+    args = parser.parse_args(argv[1:])
 
     try:
+        if command in ("build", "run") and len(args.file) > 1:
+            parser.error("only one FILE.th may be compiled")
         if command == "run" and (args.output or args.exe):
             flag = "--output" if args.output else "--exe"
             raise project.ProjectError(

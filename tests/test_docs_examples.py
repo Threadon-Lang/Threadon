@@ -210,3 +210,26 @@ def test_fragment_doc_example_is_still_not_a_standalone_program(key):
         or "input(" in source
         or source.lstrip().startswith(("python3", "THREADON", "sudo"))
     )
+
+
+def test_non_example_docs_match_verified_cli_and_runtime_behaviour():
+    testing = (DOCS / "testing.html").read_text()
+    projects = (DOCS / "projects.html").read_text()
+    runtime = (DOCS / "runtime.html").read_text()
+    casts = (DOCS / "casts.html").read_text()
+
+    assert "[PASS] test_list" in testing
+    assert "[FAIL] test_list" not in testing
+    assert "2 tests 0 failed" in testing
+    assert "are not scanned for suites unless you name them" in testing
+
+    assert "python3 -m threadon clean [--modules]" in projects
+    assert "cache clear [--modules]" not in projects
+    assert "run</code> executes quietly" in projects
+    assert "can shadow it" in projects
+    assert "cannot be shadowed" not in projects
+
+    assert "List index on List[Int32]" in runtime
+    assert "main.th:4:9" not in runtime
+
+    assert "# 3.500000" in casts

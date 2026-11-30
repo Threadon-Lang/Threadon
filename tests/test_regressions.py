@@ -2586,6 +2586,265 @@ def test_run_rejects_exe_flag(tmp_path, capsys):
     assert not exe.exists()
 
 
+def test_purity_checker_checks_elif_conditions():
+    source = """\
+def impure() -> Int32
+    return 1
+
+puredef p(x: Int32) -> Int32
+    if x == 0:
+        return 0
+    elif impure() == 1:
+        return 1
+    return 2
+
+def main() -> Int32
+    print(p(1))
+    return 0
+"""
+    with pytest.raises(Exception, match="may not call non-pure function 'impure'"):
+        compile_ir(source)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_sccp_keeps_boolean_constants_and_branch_merge_semantics():
+    from compile_test import run_llvm
+
+    source = """\
+def main() -> Int32
+    print(False and True, False or True)
+    if False:
+        x: Int32 = 7
+    else:
+        x: Int32 = 8
+    print(x)
+    return 0
+"""
+    result = run_llvm(compile_ir(source))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "False True\n8\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_negative_zero_float_constant_is_preserved():
+    from compile_test import run_llvm
+
+    source = """\
+def main() -> Int32
+    x: Float64 = -0.0
+    print(x, 1.0 / x)
+    return 0
+"""
+    result = run_llvm(compile_ir(source))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "-0.000000 -inf\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_optimizer_does_not_apply_invalid_float_self_folds():
+    from compile_test import run_llvm
+
+    source = """\
+def main() -> Int32
+    n: Float64 = 1e400 / 1e400
+    print(n == n, n != n, n <= n, n >= n)
+    print(n - n)
+    return 0
+"""
+    result = run_llvm(compile_ir(source))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "False True False False\n-nan\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_non_tail_recursive_inlining_terminates():
+    from compile_test import run_llvm
+
+    source = """\
+def fact(n: Int32) -> Int32
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+def main() -> Int32
+    print(fact(5))
+    return 0
+"""
+    result = run_llvm(compile_ir(source, inline_threshold=30))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "120\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_duplicate_checker_does_not_leak_if_without_else():
+    source = """\
+def main() -> Int32
+    if True:
+        x: Int32 = 1
+    x: Int32 = 2
+    print(x)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "2\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_comptime_can_reference_earlier_comptime_constants():
+    source = """\
+comptime N: Int32 = 4
+comptime M: Int32 = N + 1
+
+def main() -> Int32
+    print(M)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "5\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_comptime_and_or_short_circuit():
+    source = """\
+comptime N: Int32:
+    x: Int32 = 0
+    a: Bool = False and (1 // x == 1)
+    b: Bool = True or (1 // x == 1)
+    return 0
+
+def main() -> Int32
+    print(N)
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "0\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_union_typed_parameter_defaults_are_accepted():
+    from compile_test import run_llvm
+
+    source = """\
+def int_default(x: Int32 | Float32 = 3) -> Int32 | Float32
+    return x
+
+def float_default(x: Int32 | Float32 = 3.5) -> Int32 | Float32
+    return x
+
+def group_default(x: Int = 3) -> Int
+    return x
+
+def main() -> Int32
+    print(int_default(), float_default(), group_default())
+    return 0
+"""
+    result = run_llvm(compile_ir(source))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "3 3.500000 3\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_qualified_alias_keeps_repeated_module_segment():
+    from compile_test import run_llvm
+
+    importer = Importer()
+    importer.register_source("lib", "def f() -> Int32\n    return 1\n")
+    importer.register_source("lib.lib", "def f() -> Int32\n    return 2\n")
+    source = """\
+import lib as l
+
+def main() -> Int32
+    print(l.lib.f())
+    return 0
+"""
+    result = run_llvm(compile_source(source, importer=importer))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "2\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_none_type_function_without_return_gets_implicit_return():
+    source = """\
+def noop() -> NoneType
+    print(1)
+
+def main() -> Int32
+    noop()
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_ref_of_variable_declared_in_if_branches_uses_each_value():
+    source = """\
+def f(x: Int32) -> Int32
+    if x > 0:
+        a: Int32 = 1
+    else:
+        a: Int32 = 2
+    b: Int32 = a^
+    return b
+
+def main() -> Int32
+    print(f(1), f(-1))
+    return 0
+"""
+    result = _run_source(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1 2\n"
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_project_cache_tracks_sibling_imports(tmp_path, monkeypatch, capfd):
+    assert cli.main(["init", "p", "--dir", str(tmp_path)]) == 0
+    capfd.readouterr()
+    root = tmp_path / "p"
+    (root / "alt").mkdir()
+    helper = root / "alt" / "helper.th"
+    helper.write_text("def answer() -> Int32\n    return 42\n")
+    (root / "alt" / "main.th").write_text(
+        "from helper import answer\n\n"
+        "def main() -> Int32\n"
+        "    print(answer())\n"
+        "    return 0\n"
+    )
+    monkeypatch.chdir(root)
+
+    assert cli.main(["build", "alt/main.th"]) == 0
+    capfd.readouterr()
+    assert cli.main(["run", "alt/main.th"]) == 0
+    assert capfd.readouterr().out == "42\n"
+
+    helper.write_text("def answer() -> Int32\n    return 99\n")
+    assert cli.main(["run", "alt/main.th"]) == 0
+    assert capfd.readouterr().out == "99\n"
+
+
+def test_project_run_rejects_multiple_source_files(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["run", "first.th", "second.th"])
+    assert exc.value.code == 2
+    assert "only one FILE.th may be compiled" in capsys.readouterr().err
+
+
 # --- explicit list types ----------------------------------------------------
 
 

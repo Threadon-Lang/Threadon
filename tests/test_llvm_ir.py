@@ -868,7 +868,7 @@ def run() -> Int32
     run = llvm[run_idx:]
     assert "call i32 @f(i32 %t0, i32 %t1, float %t2)" in run
     assert "add i32 0, 5" in run
-    assert "fadd float 0.0" in run
+    assert "fadd float -0.0" in run
 
 
 def test_default_params_runtime():

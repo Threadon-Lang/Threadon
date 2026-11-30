@@ -5,6 +5,8 @@ from .builtins import (
     BUILTIN_SIGS,
     FLOAT_TYPES,
     is_list_type,
+    is_union_type,
+    union_members,
 )
 from .errors import abort, report_warning
 from .lexer import Token
@@ -346,8 +348,12 @@ class DuplicateChecker:
         if node.else_body:
             for stmt in node.else_body:
                 self.visit(stmt, else_scope)
+        else:
+            # Without an else branch the parser keeps declarations local to
+            # each branch, so they must not be promoted to the parent scope.
+            return None
 
-        all_scopes = [if_scope] + elif_scopes + ([else_scope] if else_scope else [])
+        all_scopes = [if_scope] + elif_scopes + [else_scope]
 
         merged_vars = set().union(*all_scopes)
 
@@ -726,6 +732,8 @@ class MissingReturnChecker:
             self.check_function(func)
 
     def check_function(self, func):
+        if func.return_type == "NoneType":
+            return
         if not self.block_returns(func.body):
             self.error(f"Function '{func.name}' does not return on all paths")
 
@@ -968,7 +976,8 @@ class PurityChecker:
             elif t == "IfStmt":
                 self._check_expr(stmt.condition)
                 self._check_block(stmt.body)
-                for _, body in stmt.elif_blocks:
+                for condition, body in stmt.elif_blocks:
+                    self._check_expr(condition)
                     self._check_block(body)
                 self._check_block(stmt.else_body or [])
 
@@ -1218,6 +1227,11 @@ class KernelChecker:
         if is_list_type(t):
             self._check_type(t[5:-1], f"{what} element")
             return
+        if is_union_type(t) and all(
+            member in ALL_INT_TYPES or member in FLOAT_TYPES
+            for member in union_members(t)
+        ):
+            return
         self.error(
             f"Kernel function '{self.func_name}' {what} must be an integer, "
             f"float or List type, got '{t}'"
@@ -1276,10 +1290,14 @@ class KernelChecker:
                 self._check_global_name(stmt.name)
                 self._check_expr(stmt.expr)
 
-            elif t in ("FieldAssign", "IndexAssign"):
+            elif t == "FieldAssign":
+                self._check_global_name(stmt.name)
+                self._check_expr(stmt.expr)
+
+            elif t == "IndexAssign":
                 self._check_global_expr(stmt.target)
                 self._check_expr(stmt.target)
-                self._check_expr(getattr(stmt, "index", None))
+                self._check_expr(stmt.index)
                 self._check_expr(stmt.value)
 
             elif t == "ExprStmt":
@@ -1288,7 +1306,8 @@ class KernelChecker:
             elif t == "IfStmt":
                 self._check_expr(stmt.condition)
                 self._check_block(stmt.body)
-                for _, body in stmt.elif_blocks:
+                for condition, body in stmt.elif_blocks:
+                    self._check_expr(condition)
                     self._check_block(body)
                 self._check_block(stmt.else_body or [])
 

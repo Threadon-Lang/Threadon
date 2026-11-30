@@ -247,6 +247,7 @@ class Parser:
         self.auto_struct_aliases = set()
         self.auto_class_aliases = set()
         self.module_aliases = {}
+        self.comptime_values = {}
         self.lazy_imports = {}
         self.current_class = None
         self._infer_return = False
@@ -1063,10 +1064,18 @@ class Parser:
         member = parts[-1]
 
         full_segments = base_segments[:]
-        for segment in parts[1:-1]:
-            if full_segments and full_segments[-1] == segment:
-                continue
-            full_segments.append(segment)
+        if parts[0] == base_segments[0]:
+            # In an unaliased import the leading segments repeat the base
+            # path (``import std.math`` then ``std.math.f()``).  An alias
+            # replaces that prefix, so its following segments are real
+            # submodule names and must be kept (``import lib as l`` then
+            # ``l.lib.f()`` addresses ``lib.lib.f``).
+            for segment in parts[1:-1]:
+                if full_segments and full_segments[-1] == segment:
+                    continue
+                full_segments.append(segment)
+        else:
+            full_segments.extend(parts[1:-1])
 
         usage_path = ".".join(full_segments)
         return self.import_member(usage_path, member)
@@ -2035,10 +2044,12 @@ class Parser:
                     self.struct_defs,
                     self.func_sigs,
                     self.class_defs,
+                    self.comptime_values,
                 )
             except Exception as e:
                 self.give_error(f"Error evaluating comptime '{name}': {e}")
 
+            self.comptime_values[name] = (var_type or "Int32", value)
             # Register in module-level scope for type checking
             self.declare_var(name, var_type or "Int32")
 
@@ -2073,10 +2084,12 @@ class Parser:
                 self.struct_defs,
                 self.func_sigs,
                 self.class_defs,
+                self.comptime_values,
             )
         except Exception as e:
             self.give_error(f"Error evaluating comptime '{name}': {e}")
 
+        self.comptime_values[name] = (var_type, value)
         # Register in module-level scope for type checking
         self.declare_var(name, var_type)
 
@@ -2466,13 +2479,20 @@ class Parser:
                 )
             default_type = self.detect_expr_type(pdefault)
             if default_type != ptype:
-                if (
+                if self._check_assign(
+                    pdefault, default_type, ptype,
+                    f"Default value for parameter '{pname}'",
+                ):
+                    pass
+                elif (
                     self._is_const_int_expr(pdefault) and ptype in self._INT_TYPES
                 ) or (
                     self._is_const_float_expr(pdefault) and ptype in self._FLOAT_TYPES
                 ):
                     self._set_expr_type(pdefault, ptype)
-                    self._check_literal_range(pdefault,ptype)
+                    self._check_literal_range(pdefault, ptype)
+                elif self._try_adapt_literal(pdefault, default_type, ptype):
+                    pass
                 else:
                     self.give_error(
                         f"Default value for parameter '{pname}' must have "
@@ -4054,6 +4074,11 @@ class Parser:
             return True
         if is_list_type(t):
             return self._is_kernel_type(t[5:-1])
+        if is_union_type(t):
+            return all(
+                member in ALL_INT_TYPES or member in FLOAT_TYPES
+                for member in union_members(t)
+            )
         return False
 
     def _validate_kernel_type(self, t, what):

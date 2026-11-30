@@ -1229,8 +1229,8 @@ def projects_page():
          "Print the user module cache directory."),
         ("<code>python3 -m threadon cache list</code>",
          "List cached module snapshots."),
-        ("<code>python3 -m threadon cache clear [--modules]</code>",
-         "Clear the project cache; with <code>--modules</code>, also clear the user cache."),
+        ("<code>python3 -m threadon clean [--modules]</code>",
+         "Clear the project compile cache; with <code>--modules</code>, also clear the user module cache."),
     ])
 
     deps = ("<p>Add a dependency with a name and a directory. The name is how you import "
@@ -1250,14 +1250,15 @@ def projects_page():
              "yet: the compiler does not currently read it to reject a changed dependency.</p>\n"
              "<p>The compile cache lives in <code>&lt;root&gt;/.threadon/cache</code>. Its "
              "metadata records whether native modules were present: when a project switches "
-             "to or away from a native module, the cached IR is skipped and rebuilt. Cached "
-             "runs print <code>cached ...</code> so you can tell what happened.</p>")
+             "to or away from a native module, the cached IR is skipped and rebuilt. "
+             "<code>build</code> prints <code>cached ...</code> when it reuses IR; "
+             "<code>run</code> executes quietly.</p>")
 
     compat = bullets([
         "Python 3.9 or newer. <code>tomllib</code> is optional; the small parser handles the config format itself.",
         "Project discovery walks up from the current directory to find the nearest <code>threadon.toml</code>.",
         "If you pass a source file, its directory is used too, so invoking the compiler from outside the project still finds its imports.",
-        "The bundled standard library is always searched last and cannot be shadowed by an accidental local <code>math.th</code>.",
+        "The bundled standard library is searched last, so a local <code>math.th</code> can shadow it.",
         "Set <code>THREADON_CACHE_DIR</code> to move the user module cache away from <code>~/.cache/threadon/modules</code>.",
     ])
 
@@ -2149,26 +2150,28 @@ def teardown() -> Bool
 ]) + '''
 <p>The generated runner prints one line per test and a summary:</p>
 <pre class="out">[PASS] test_add
-[FAIL] test_list
+[PASS] test_list
 --------------
-2 tests 1 failed</pre>
+2 tests 0 failed</pre>
+<p>Each test line starts with <code>[PASS]</code> or <code>[FAIL]</code>, followed
+by the function name.</p>
 <p>The process exits with the number of failed tests, so a shell script or CI
 job can use the exit code directly. An empty suite prints
 <code>(no test functions found)</code>.</p>
 '''),
         sec("commands", "Discovering and running suites", '''
 ''' + table(["Command", "What it does"], [
-    ["<code>python3 -m threadon test</code>", "Discover and run every <code>test.th</code> in the project and its include paths."],
+    ["<code>python3 -m threadon test</code>", "Discover and run every <code>test.th</code> in the project root and standard library."],
     ["<code>python3 -m threadon test tests/test.th</code>", "Run the named file or directory."],
     ["<code>python3 -m threadon test -k PATTERN</code>", "Run only tests whose name contains <code>PATTERN</code>, for example <code>-k add</code>."],
     ["<code>python3 -m threadon file.th --run-tests</code>", "Compile <code>file.th</code> and run its generated suite."],
     ["<code>python3 -m threadon file.th --run-tests -k list</code>", "Apply the name filter to that file's suite."],
 ]) + '''
 <p>Discovery looks at explicit files and directories first, then the project
-root, every <code>-I DIR</code> path, and the standard library directory. With
-no matches, the compiler prints <code>no test.th files found</code>. With a
-filter that matches no test name, it prints
-<code>(no tests match 'PATTERN')</code>.</p>
+root and the standard library directory. Include paths are searched for imports,
+but they are not scanned for suites unless you name them. With no matches, the
+compiler prints <code>no test.th files found</code>. With a filter that matches
+no test name, it prints <code>(no tests match 'PATTERN')</code>.</p>
 <p>All compile flags can be combined with test commands: <code>-I</code>,
 <code>-O N</code>, <code>--debug</code> and <code>--flag-inf</code> are passed
 through to each suite. The compile cache key includes the test filter, so a
@@ -2223,12 +2226,13 @@ printed before IR is generated and starts with <code>Error:</code>. A failure in
 the running program is emitted by generated code with a banner:</p>
 <pre class="out">[RUNTIME ERROR]
 │ Error: List index out of bounds
-├─> Location: main.th:4:9
+├─> Location: List index on List[Int32]
 └─> Process terminated with exit code 1</pre>
 <p>The payload usually starts with <code>Error:</code> too, and the process
-exits with status 1. The location line names the source position when the
-compiler can recover it. These messages are not compiler diagnostics; see
-<a href="diagnostics.html">Diagnostics</a> for the compile-time format.</p>
+exits with status 1. The location line describes the failing operation rather
+than a <code>file:line</code> source position. These messages are not compiler
+diagnostics; see <a href="diagnostics.html">Diagnostics</a> for the compile-time
+format.</p>
 '''),
         sec("always", "Checks that are always on", '''
 <p>A few guards exist in every build, with or without <code>--debug</code>:</p>

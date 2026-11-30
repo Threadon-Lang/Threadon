@@ -20,11 +20,11 @@ class ComptimeError(Exception):
     pass
 
 class ComptimeInterpreter:
-    def __init__(self, struct_defs=None, func_sigs=None, class_defs=None):
+    def __init__(self, struct_defs=None, func_sigs=None, class_defs=None, variables=None):
         self.struct_defs = struct_defs or {}
         self.func_sigs = func_sigs or {}
         self.class_defs = class_defs or {}
-        self.variables = {}
+        self.variables = dict(variables) if variables else {}
         self.return_value = None
         self._in_function = False
 
@@ -126,6 +126,13 @@ class ComptimeInterpreter:
         return self.variables[node.name][1]
 
     def eval_BinaryExpr(self, node):
+        if node.op == "and":
+            left = self.eval(node.left)
+            return left if not left else self.eval(node.right)
+        if node.op == "or":
+            left = self.eval(node.left)
+            return left if left else self.eval(node.right)
+
         left = self.eval(node.left)
         right = self.eval(node.right)
         
@@ -159,10 +166,6 @@ class ComptimeInterpreter:
             return left <= right
         elif node.op == ">=":
             return left >= right
-        elif node.op == "and":
-            return left and right
-        elif node.op == "or":
-            return left or right
         raise ComptimeError(f"Unknown binary operator: {node.op}")
 
     def eval_UnaryExpr(self, node):
@@ -413,8 +416,8 @@ class ContinueSignal(Exception):
     pass
 
 
-def eval_comptime(node, struct_defs, func_sigs, class_defs):
-    interpreter = ComptimeInterpreter(struct_defs, func_sigs, class_defs)
+def eval_comptime(node, struct_defs, func_sigs, class_defs, variables=None):
+    interpreter = ComptimeInterpreter(struct_defs, func_sigs, class_defs, variables)
     try:
         for stmt in node.body:
             interpreter.eval(stmt)

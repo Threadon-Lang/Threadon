@@ -498,6 +498,7 @@ class SSABuilder:
         self.func_returns = {}
         self.func_params = {}
 
+        self.comptime_values = {}
         self.aliases = {}
 
         self.ptr_vars = {}
@@ -963,10 +964,12 @@ class SSABuilder:
                 self.module.types,
                 self.func_returns,
                 self.module.class_bases,
+                self.comptime_values,
             )
         except Exception as e:
             abort(f"Error evaluating comptime '{node.name}': {e}")
 
+        self.comptime_values[node.name] = (node.var_type, value)
         # Register as module variable with the computed value
         self.module.module_vars.append((node.name, node.var_type, value))
 
@@ -1109,7 +1112,10 @@ class SSABuilder:
             f"{var_type}*"
         )
 
-        self.current_block.add_instr(
+        # A ref may be used after an if/else merge even when the variable was
+        # declared inside a branch.  Keep the allocation in the entry block so
+        # the pointer dominates every later load and store.
+        self.current_func.blocks[0].add_instr(
             IRInstr(
                 "alloca",
                 [var_type],
@@ -1130,6 +1136,13 @@ class SSABuilder:
         self.ptr_vars[name] = ptr
 
         return ptr
+
+    def _declare_ref(self, name, var_type, value):
+        """Initialise a ref-backed local, including branch re-declarations."""
+        if name in self.ptr_vars:
+            self.set_var(name, value)
+        else:
+            self._promote_to_alloca(name, var_type, value)
 
 
     def emit_function(self, func_ast: FunctionDef):
@@ -1188,6 +1201,12 @@ class SSABuilder:
         self._emit_stmt_list(
             func_ast.body
         )
+
+        if (
+            func_ast.return_type == "NoneType"
+            and self.current_block.terminator is None
+        ):
+            self.current_block.set_terminator(IRInstr("ret_void", []))
 
         self.pop_env()
 
@@ -1583,11 +1602,6 @@ class SSABuilder:
                 node.var_type
             )
 
-            self.set_var(
-                node.name,
-                val,
-            )
-
             self.current_block.add_instr(
                 IRInstr(
                     "undef",
@@ -1597,10 +1611,11 @@ class SSABuilder:
             )
 
             if node.name in self.ref_vars:
-                self._promote_to_alloca(
+                self._declare_ref(node.name, node.var_type, val)
+            else:
+                self.set_var(
                     node.name,
-                    node.var_type,
-                    self.get_var(node.name),
+                    val,
                 )
 
             return
@@ -1664,11 +1679,7 @@ class SSABuilder:
         rhs = self._copy_shared(rhs)
 
         if node.name in self.ref_vars:
-            self._promote_to_alloca(
-                node.name,
-                node.var_type,
-                rhs,
-            )
+            self._declare_ref(node.name, node.var_type, rhs)
         else:
             self.set_var(
                 node.name,

@@ -195,7 +195,7 @@ def test_const_values_from_strings_and_non_numeric_objects():
          ins("const", "7", result=v("%b", "Int32")),
          ins("const", None, result=v("%c", "Int32"))]
     )
-    assert "%a = fadd i32 0.0, 0x" in xml
+    assert "%a = fadd i32 -0.0, 0x" in xml
     assert "%b = add i32 0, 7" in xml
     assert "%c = add i32 0, 0" in xml
 

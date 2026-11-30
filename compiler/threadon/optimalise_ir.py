@@ -15,6 +15,7 @@ class IROptimizer:
         self._temp_counter = 0
         self.debug_mode = debug_mode
         self._original_sizes = {}
+        self._call_ancestry = {}
 
 
     def optimize(self, module):
@@ -103,6 +104,10 @@ class IROptimizer:
         if isinstance(val, (int, float)):
             return val
         if isinstance(val, str):
+            if val == "True":
+                return True
+            if val == "False":
+                return False
             try:
                 if ('e' in val or 'E' in val or '.' in val) and not val.startswith('"'):
                     return float(val)
@@ -110,6 +115,16 @@ class IROptimizer:
             except ValueError:
                 pass
         return None
+
+    def _is_float_result(self, instr):
+        result = getattr(instr, "result", None)
+        return isinstance(result, SSAValue) and result.type in FLOAT_TYPES
+
+    def _has_float_operand(self, instr):
+        return any(
+            isinstance(arg, SSAValue) and arg.type in FLOAT_TYPES
+            for arg in instr.args
+        )
 
     def _is_zero(self, val):
         v = self._get_const_value(val)
@@ -403,9 +418,10 @@ class IROptimizer:
                     return set()
                 if c is None:
                     return None
-                if c is True:
+                truth = self._to_number(c)
+                if truth is True:
                     return get_lat(instr.args[1].name) if isinstance(instr.args[1], SSAValue) else instr.args[1]
-                if c is False:
+                if truth is False:
                     return get_lat(instr.args[2].name) if isinstance(instr.args[2], SSAValue) else instr.args[2]
             return set()
 
@@ -424,10 +440,10 @@ class IROptimizer:
                     elif block.terminator.op == "cond_br":
                         cond = block.terminator.args[0]
                         c = get_lat(cond.name) if isinstance(cond, SSAValue) else cond
-                        if isinstance(c, set) or c is None:
+                        if isinstance(c, set) or c is None or self._to_number(c) is None:
                             add_edge(to, block.terminator.args[1])
                             add_edge(to, block.terminator.args[2])
-                        elif c:
+                        elif self._to_number(c):
                             add_edge(to, block.terminator.args[1])
                         else:
                             add_edge(to, block.terminator.args[2])
@@ -444,10 +460,10 @@ class IROptimizer:
                             if b.terminator is user:
                                 cond = user.args[0]
                                 c = get_lat(cond.name) if isinstance(cond, SSAValue) else cond
-                                if isinstance(c, set) or c is None:
+                                if isinstance(c, set) or c is None or self._to_number(c) is None:
                                     add_edge(b.label, user.args[1])
                                     add_edge(b.label, user.args[2])
-                                elif c:
+                                elif self._to_number(c):
                                     add_edge(b.label, user.args[1])
                                 else:
                                     add_edge(b.label, user.args[2])
@@ -592,6 +608,9 @@ class IROptimizer:
 
                 if op == "add":
                     left, right = instr.args
+                    if self._is_float_result(instr):
+                        i += 1
+                        continue
                     if self._is_zero(right):
                         self._replace_value(instr.result, left)
                         self._remove_instr(block, i)
@@ -610,7 +629,7 @@ class IROptimizer:
                         self._remove_instr(block, i)
                         changed = True
                         continue
-                    if left is right:
+                    if left is right and not self._is_float_result(instr):
                         old_args = instr.args
                         instr.op = "const"
                         instr.args = [0]
@@ -632,7 +651,10 @@ class IROptimizer:
                         self._remove_instr(block, i)
                         changed = True
                         continue
-                    if self._is_zero(left) or self._is_zero(right):
+                    if (
+                        not self._is_float_result(instr)
+                        and (self._is_zero(left) or self._is_zero(right))
+                    ):
                         old_args = instr.args
                         instr.op = "const"
                         instr.args = [0]
@@ -668,7 +690,7 @@ class IROptimizer:
 
                 elif op in ("cmp_eq", "cmp_ne"):
                     left, right = instr.args
-                    if left is right:
+                    if left is right and not self._has_float_operand(instr):
                         result = (op == "cmp_eq")
                         old_args = instr.args
                         instr.op = "const"
@@ -681,7 +703,7 @@ class IROptimizer:
 
                 elif op == "cmp_lt" or op == "cmp_gt":
                     left, right = instr.args
-                    if left is right:
+                    if left is right and not self._has_float_operand(instr):
                         old_args = instr.args
                         instr.op = "const"
                         instr.args = [False]
@@ -693,7 +715,7 @@ class IROptimizer:
 
                 elif op == "cmp_le" or op == "cmp_ge":
                     left, right = instr.args
-                    if left is right:
+                    if left is right and not self._has_float_operand(instr):
                         old_args = instr.args
                         instr.op = "const"
                         instr.args = [True]
@@ -1586,6 +1608,7 @@ class IROptimizer:
     def _inline_module(self, module):
         changed = True
         self._inline_counter = 0
+        self._call_ancestry = {}
         while changed:
             changed = False
             func_map = {f.name: f for f in module.funcs}
@@ -1601,7 +1624,12 @@ class IROptimizer:
                             continue
                         callee_name = instr.args[0]
                         callee = func_map.get(callee_name)
-                        if not callee or callee is func:
+                        ancestry = self._call_ancestry.get(instr, (func.name,))
+                        if (
+                            not callee
+                            or callee is func
+                            or callee_name in ancestry
+                        ):
                             i += 1
                             continue
                         callee_size = self._original_sizes.get(
@@ -1610,11 +1638,14 @@ class IROptimizer:
                         if callee_size > self.inline_threshold:
                             i += 1
                             continue
-                        self._inline_call(func, block, i, instr, callee)
+                        self._inline_call(
+                            func, block, i, instr, callee,
+                            ancestry + (callee.name,),
+                        )
                         changed = True
                         i = 0
 
-    def _inline_call(self, caller, block, idx, call_instr, callee):
+    def _inline_call(self, caller, block, idx, call_instr, callee, ancestry):
         suffix = f"_inl{self._inline_counter}"
         self._inline_counter += 1
         after_label = f"after{suffix}"
@@ -1656,6 +1687,8 @@ class IROptimizer:
                     new_result = map_val(old_instr.result) if isinstance(old_instr.result, SSAValue) else None
                     new_instr = IRInstr(old_instr.op, new_args, result=new_result)
                     new_block.add_instr(new_instr)
+                    if new_instr.op == "call":
+                        self._call_ancestry[new_instr] = ancestry
                     if isinstance(new_result, SSAValue):
                         new_result.def_instr = new_instr
                     for a in new_args:
@@ -1698,6 +1731,7 @@ class IROptimizer:
                 ret_infos.append((new_block, t.args[0] if len(t.args) > 0 else None))
 
         block.instructions.pop(idx)
+        self._call_ancestry.pop(call_instr, None)
         for a in call_instr.args:
             if isinstance(a, SSAValue) and call_instr in a.users:
                 a.users.remove(call_instr)

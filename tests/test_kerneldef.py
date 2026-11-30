@@ -204,6 +204,78 @@ def test_kerneldef_rejects_non_kernel_types(ptype, value):
         compile_source(source, importer=Importer())
 
 
+def test_kerneldef_checks_elif_conditions():
+    source = """\
+g: Int32 = 0
+
+def setg(x: Int32) -> Int32
+    g = x
+    return x
+
+kerneldef bad(x: Int32) -> Int32
+    if x == 0:
+        return 0
+    elif setg(x) == 1:
+        return 1
+    return 2
+
+def main() -> Int32
+    return bad(1)
+"""
+    with pytest.raises(Exception, match="may only call other kerneldef functions, got 'setg'"):
+        compile_source(source, importer=Importer())
+
+    global_source = """\
+g: Int32 = 1
+
+kerneldef bad(x: Int32) -> Int32
+    if x == 0:
+        return 0
+    elif g == 1:
+        return 1
+    return 2
+
+def main() -> Int32
+    return bad(1)
+"""
+    with pytest.raises(Exception, match="may not access global variable 'g'"):
+        compile_source(global_source, importer=Importer())
+
+
+def test_kerneldef_field_assign_reports_kernel_error_not_attribute_error():
+    source = """\
+struct S:
+    x: Int32
+
+g: S = S(x=1)
+
+kerneldef bad() -> Int32
+    g.x = 2
+    return 1
+
+def main() -> Int32
+    return bad()
+"""
+    with pytest.raises(Exception, match="may not access global variable 'g'"):
+        compile_source(source, importer=Importer())
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(shutil.which("lli") is None, reason="lli not available")
+def test_kerneldef_accepts_numeric_type_groups():
+    source = """\
+kerneldef add(a: Int, b: Int) -> Int
+    return a + b
+
+def main() -> Int32
+    print(add(1, 2))
+    return 0
+"""
+    result = _run(source)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "3\n"
+
+
 def test_kerneldef_is_only_allowed_at_module_level():
     source = """\
 def main() -> Int32

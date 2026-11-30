@@ -2594,14 +2594,14 @@ class LLVMIRCompiler:
                         f"non-finite floating-point constant {fval} in {rtype} "
                         f"(--flag-inf enabled)"
                     )
-                return f"{res} = fadd {rtype} 0.0, 0x{self._f64_hex(fval)}"
+                return f"{res} = fadd {rtype} -0.0, 0x{self._f64_hex(fval)}"
             if rtype == "float":
                 fval = struct.unpack('<f', struct.pack('<f', fval))[0]
-                return f"{res} = fadd float 0.0, 0x{self._f64_hex(fval)}"
+                return f"{res} = fadd float -0.0, 0x{self._f64_hex(fval)}"
             if rtype == "half":
                 fval = struct.unpack('<f', struct.pack('<f', fval))[0]
-                return f"{res} = fadd half 0.0, 0x{self._f64_hex(fval)}"
-            return f"{res} = fadd {rtype} 0.0, 0x{self._f64_hex(fval)}"
+                return f"{res} = fadd half -0.0, 0x{self._f64_hex(fval)}"
+            return f"{res} = fadd {rtype} -0.0, 0x{self._f64_hex(fval)}"
         if isinstance(val, int) or (isinstance(val, str) and '.' not in val):
             v = int(val)
             width = int(rtype[1:])
@@ -2611,7 +2611,7 @@ class LLVMIRCompiler:
             return f"{res} = add {rtype} 0, {v}"
         if isinstance(val, str):
             if '.' in val:
-                return f"{res} = fadd {rtype} 0.0, 0x{self._f64_hex(float(val))}"
+                return f"{res} = fadd {rtype} -0.0, 0x{self._f64_hex(float(val))}"
         return f"{res} = add {rtype} 0, 0"
     def _emit_string_const(self, res, val):
         gname = self._string_global(val)
