@@ -1,6 +1,11 @@
 from dataclasses import fields, is_dataclass
 
-from .builtins import BUILTIN_SIGS
+from .builtins import (
+    ALL_INT_TYPES,
+    BUILTIN_SIGS,
+    FLOAT_TYPES,
+    is_list_type,
+)
 from .errors import abort, report_warning
 from .lexer import Token
 from .nodes import LiteralExpr, RefExpr
@@ -1169,6 +1174,263 @@ class LiteralRangeChecker:
                 self._visit(getattr(node, f.name, None))
 
 
+class KernelChecker:
+    """Enforce the restrictions on functions declared with ``kerneldef``.
+
+    Kernel functions form a separate compilation unit: they cannot touch
+    module state, they can only call other kernel functions, and their values
+    are limited to integer, float and list types.  The CPU backend consumes the
+    same lowered IR; a future GPU backend can consume the separate kernel IR
+    without having to undo global access or arbitrary calls.
+    """
+
+    KERNEL_BUILTINS = {"len"}
+    LIST_METHODS = {"append", "pop", "insert", "remove"}
+
+    def __init__(self, native_functions=None, global_vars=None):
+        self.native_functions = set(native_functions or ())
+        self.global_vars = set(global_vars or ())
+        self.kernel_functions = set()
+        self.func_name = None
+        self.locals = set()
+
+    def error(self, msg):
+        abort(msg)
+
+    def check(self, ast):
+        self.global_vars |= {
+            node.name
+            for node in ast
+            if type(node).__name__ in ("VarDecl", "ComptimeStmt")
+        }
+        self.kernel_functions = {
+            func.name
+            for func in iter_functions(ast)
+            if getattr(func, "kernel", False)
+        }
+        for func in iter_functions(ast):
+            if getattr(func, "kernel", False):
+                self.check_function(func)
+
+    def _check_type(self, t, what):
+        if t in ALL_INT_TYPES or t in FLOAT_TYPES:
+            return
+        if is_list_type(t):
+            self._check_type(t[5:-1], f"{what} element")
+            return
+        self.error(
+            f"Kernel function '{self.func_name}' {what} must be an integer, "
+            f"float or List type, got '{t}'"
+        )
+
+    def check_function(self, func):
+        self.func_name = func.name
+        if getattr(func, "var_arg", None) or getattr(func, "kw_arg", None):
+            self.error(
+                f"Kernel function '{self.func_name}' cannot have variadic parameters"
+            )
+        for pname, ptype, default in func.params:
+            self._check_type(ptype, f"parameter '{pname}'")
+            if default is not None:
+                self._check_expr(default)
+        self._check_type(func.return_type, "return type")
+
+        self.locals = {pname for pname, _, _ in func.params}
+        for stmt in func.body:
+            self._collect_locals(stmt)
+        self._check_block(func.body)
+
+    def _collect_locals(self, stmt):
+        t = type(stmt).__name__
+        if t == "VarDecl":
+            self.locals.add(stmt.name)
+        elif t == "IfStmt":
+            for inner in stmt.body:
+                self._collect_locals(inner)
+            for _, body in stmt.elif_blocks:
+                for inner in body:
+                    self._collect_locals(inner)
+            for inner in stmt.else_body or []:
+                self._collect_locals(inner)
+        elif t == "WhileStmt":
+            for inner in stmt.body:
+                self._collect_locals(inner)
+            for inner in stmt.step or []:
+                self._collect_locals(inner)
+        elif t in ("ThreadNode", "ComptimeStmt"):
+            for inner in stmt.body:
+                self._collect_locals(inner)
+
+    def _check_block(self, stmts):
+        for stmt in stmts:
+            t = type(stmt).__name__
+
+            if t == "VarDecl":
+                self._check_type(stmt.var_type, f"variable '{stmt.name}'")
+                self._check_expr(stmt.expr)
+
+            elif t == "ReturnStmt":
+                self._check_expr(stmt.value)
+
+            elif t == "Assign":
+                self._check_global_name(stmt.name)
+                self._check_expr(stmt.expr)
+
+            elif t in ("FieldAssign", "IndexAssign"):
+                self._check_global_expr(stmt.target)
+                self._check_expr(stmt.target)
+                self._check_expr(getattr(stmt, "index", None))
+                self._check_expr(stmt.value)
+
+            elif t == "ExprStmt":
+                self._check_expr(stmt.expr)
+
+            elif t == "IfStmt":
+                self._check_expr(stmt.condition)
+                self._check_block(stmt.body)
+                for _, body in stmt.elif_blocks:
+                    self._check_block(body)
+                self._check_block(stmt.else_body or [])
+
+            elif t == "WhileStmt":
+                self._check_expr(stmt.condition)
+                self._check_block(stmt.body)
+                self._check_block(stmt.step or [])
+
+            elif t == "ThreadNode":
+                self.error(
+                    f"Kernel function '{self.func_name}' may not start threads"
+                )
+
+            elif t == "ComptimeStmt":
+                self.error(
+                    f"Kernel function '{self.func_name}' may not run compile-time "
+                    "statements"
+                )
+
+    def _check_global_name(self, name):
+        if name in self.global_vars and name not in self.locals:
+            self.error(
+                f"Kernel function '{self.func_name}' may not access global "
+                f"variable '{name}'"
+            )
+
+    def _check_global_expr(self, expr):
+        t = type(expr).__name__
+        if t == "VarExpr":
+            self._check_global_name(expr.name)
+        elif t in ("FieldAccessExpr", "IndexExpr", "SliceExpr"):
+            self._check_global_expr(expr.obj)
+        elif t == "RefExpr":
+            self._check_global_expr(expr.inner)
+        elif t == "MethodCallExpr":
+            self._check_global_expr(expr.obj)
+
+    def _check_call_name(self, name):
+        if name in self.kernel_functions or name in self.KERNEL_BUILTINS:
+            return
+        if name in self.native_functions:
+            self.error(
+                f"Kernel function '{self.func_name}' may not call native "
+                f"function '{name}'"
+            )
+        self.error(
+            f"Kernel function '{self.func_name}' may only call other kerneldef "
+            f"functions, got '{name}'"
+        )
+
+    def _check_expr(self, expr):
+        if expr is None:
+            return
+        t = type(expr).__name__
+
+        if t == "LiteralExpr":
+            if expr.type not in ALL_INT_TYPES and expr.type not in FLOAT_TYPES:
+                self.error(
+                    f"Kernel function '{self.func_name}' may not use "
+                    f"'{expr.type}' values"
+                )
+            return
+
+        if t == "VarExpr":
+            self._check_global_name(expr.name)
+            return
+
+        if t == "CallExpr":
+            self._check_call_name(expr.func_name)
+            for arg in expr.args:
+                self._check_expr(arg)
+            for arg in expr.star_args or []:
+                self._check_expr(arg)
+            for _, value in expr.kwargs or []:
+                self._check_expr(value)
+            for arg in expr.star_kwargs or []:
+                self._check_expr(arg)
+            return
+
+        if t == "MethodCallExpr":
+            obj_type = getattr(expr, "obj_type", None)
+            name = getattr(expr, "func_name", None)
+            if isinstance(obj_type, str) and is_list_type(obj_type):
+                if name not in self.LIST_METHODS:
+                    self.error(
+                        f"Kernel function '{self.func_name}' may not call list "
+                        f"method '{name}'"
+                    )
+            else:
+                self._check_call_name(name)
+            self._check_global_expr(expr.obj)
+            self._check_expr(expr.obj)
+            for arg in expr.args:
+                self._check_expr(arg)
+            return
+
+        if t == "BinaryExpr":
+            self._check_expr(expr.left)
+            self._check_expr(expr.right)
+            return
+
+        if t == "UnaryExpr":
+            self._check_expr(expr.expr)
+            return
+
+        if t == "CastExpr":
+            self._check_type(expr.target_type, "cast target")
+            self._check_expr(expr.expr)
+            return
+
+        if t == "IndexExpr":
+            self._check_global_expr(expr.obj)
+            self._check_expr(expr.obj)
+            self._check_expr(expr.index)
+            return
+
+        if t == "SliceExpr":
+            self._check_global_expr(expr.obj)
+            self._check_expr(expr.obj)
+            self._check_expr(expr.start)
+            self._check_expr(expr.end)
+            return
+
+        if t == "ListLiteralExpr":
+            if getattr(expr, "type", None) is not None:
+                self._check_type(expr.type, "list literal")
+            for value in expr.elements:
+                self._check_expr(value)
+            return
+
+        if t in ("DictLiteralExpr", "InterpolatedStringExpr", "RefExpr",
+                 "FieldAccessExpr", "StructInitExpr", "ClassInitExpr"):
+            self.error(
+                f"Kernel function '{self.func_name}' may not use "
+                f"'{t}' values"
+            )
+
+        if isinstance(expr, (list, tuple)):
+            for item in expr:
+                self._check_expr(item)
+
+
 class CombinedChecker:
     def __init__(self):
         self.unreachable_checker = UnreachableChecker()
@@ -1179,6 +1441,7 @@ class CombinedChecker:
         self.missing_return_checker = MissingReturnChecker()
         self.alias_checker = AliasChecker()
         self.purity_checker = PurityChecker()
+        self.kernel_checker = KernelChecker()
 
     def run_all(self, ast, native_functions=None, global_vars=None):
         LiteralRangeChecker().check(ast)
@@ -1193,5 +1456,10 @@ class CombinedChecker:
             global_vars=global_vars,
         )
         self.purity_checker.check(ast)
+        self.kernel_checker = KernelChecker(
+            native_functions=native_functions,
+            global_vars=global_vars,
+        )
+        self.kernel_checker.check(ast)
         self.unused_checker.check(ast)
         self.dead_store_checker.check(ast)

@@ -481,9 +481,11 @@ class Parser:
         ):
             return self.parse_import()
 
-        if first in (TokenType.DEF, TokenType.PUREDEF):
+        if first in (TokenType.DEF, TokenType.PUREDEF, TokenType.KERNELDEF):
             if self._in_function:
                 self.give_error("Nested function definitions are not allowed")
+            if first == TokenType.KERNELDEF and self.current_class is not None:
+                self.give_error("kerneldef is only allowed at module level")
             return self.parse_function()
 
         if first == TokenType.RETURN:
@@ -2327,6 +2329,7 @@ class Parser:
     def parse_function(self):
         tokens = self.current_line
         is_pure = tokens[0].type == TokenType.PUREDEF
+        is_kernel = tokens[0].type == TokenType.KERNELDEF
 
         if len(tokens) < 4:
             self.give_error("Invalid function definition")
@@ -2436,6 +2439,13 @@ class Parser:
             kw_arg = (kw_arg[0], self.resolve_type(kw_arg[1]), kw_arg[2])
         return_type = self.resolve_type(return_type)
 
+        if is_kernel:
+            if var_arg is not None or kw_arg is not None:
+                self.give_error("kerneldef does not support variadic parameters")
+            for pname, ptype, _ in params:
+                self._validate_kernel_type(ptype, f"parameter '{pname}'")
+            self._validate_kernel_type(return_type, "return type")
+
         seen_default = False
         for pname, _, pdefault in params:
             if pdefault is not None:
@@ -2495,7 +2505,7 @@ class Parser:
             self.give_error("Function must return a value on all code paths")
 
         return FunctionDef(func_name_q, params, return_type, func_body, is_pure,
-                           var_arg, kw_arg)
+                           var_arg, kw_arg, kernel=is_kernel)
 
     def all_paths_return(self, stmts):
         if not stmts:
@@ -4038,6 +4048,20 @@ class Parser:
         if t == "UnaryExpr" and e.op in ("+", "-"):
             return self._is_const_expr(e.expr)
         return False
+    def _is_kernel_type(self, t):
+        """Whether a type is allowed in a kerneldef signature."""
+        if t in ALL_INT_TYPES or t in FLOAT_TYPES:
+            return True
+        if is_list_type(t):
+            return self._is_kernel_type(t[5:-1])
+        return False
+
+    def _validate_kernel_type(self, t, what):
+        if not self._is_kernel_type(t):
+            self.give_error(
+                f"kerneldef {what} must be an integer, float or List type, got '{t}'"
+            )
+
     def _is_valid_type(self, t):
         if is_group(t):
             return True

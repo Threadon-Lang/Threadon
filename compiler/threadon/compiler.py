@@ -12,6 +12,8 @@ from .errors import (
     flush_diagnostics,
 )
 from .importer import Importer
+from .kernel_ir import KernelIRBuilder
+from .nodes import FunctionDef
 from .optimalise_ir import IROptimizer
 from .test_harness import generate_test_harness
 from .to_high_ir import SSABuilder
@@ -23,6 +25,27 @@ def _flush_stray_output(buf):
     text = buf.getvalue().rstrip()
     if text:
         sys.stderr.write(text + "\n")
+
+
+def build_kernel_ir(source, importer=None):
+    """Build only the separate kernel IR for a source string.
+
+    This is primarily useful for inspecting the GPU-ready module without
+    running the full LLVM pipeline.
+    """
+    importer = importer or Importer()
+    ast = importer.load_main(source)
+    merged = ast + [
+        node
+        for mod in importer.modules()
+        if mod.ast is not None
+        for node in mod.ast
+    ]
+    kernel_funcs = [
+        node for node in merged
+        if isinstance(node, FunctionDef) and getattr(node, "kernel", False)
+    ]
+    return KernelIRBuilder().build_kernels(kernel_funcs)
 
 
 def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, flag_inf=False):
@@ -52,7 +75,19 @@ def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, 
                 native_functions=native_functions,
                 global_vars=global_vars,
             )
-            native_sigs = {}
+            kernel_funcs = [
+                node for node in merged
+                if isinstance(node, FunctionDef) and getattr(node, "kernel", False)
+            ]
+            kernel_sigs = {
+                func.name: (func.params, func.return_type)
+                for func in kernel_funcs
+            }
+            kernel_module = KernelIRBuilder().build_kernels(kernel_funcs)
+            normal_ast = [
+                node for node in merged if not any(node is k for k in kernel_funcs)
+            ]
+            native_sigs = dict(kernel_sigs)
             native_exports = []
             native_types = []
             for mod in importer.modules():
@@ -70,8 +105,11 @@ def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, 
                         (type_name, [(f.name, f.var_type) for f in fields])
                     )
             module = SSABuilder().build_from_ast(
-                merged, native_sigs=native_sigs, native_types=native_types
+                normal_ast, native_sigs=native_sigs, native_types=native_types
             )
+            module.kernels = kernel_module
+            for kernel_func in kernel_module.ir_functions():
+                module.add_func(kernel_func)
             IROptimizer(inline_threshold=inline_threshold, debug_mode=debug_mode).optimize(module)
     except ThreadonDiagnostic as e:
         # abort() already rendered this through the central diagnostics.

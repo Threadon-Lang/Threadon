@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DOCS = ROOT.parent / "Threadon-Lang.github.io"
 
-KEYWORDS = {"import", "from", "lazyimport", "lazyfrom", "def", "puredef", "return",
+KEYWORDS = {"import", "from", "lazyimport", "lazyfrom", "def", "puredef", "kerneldef", "return",
             "if", "elif", "else", "while", "for", "in", "break", "continue",
             "and", "or", "not", "True", "False", "None", "as", "class", "struct",
             "thread", "on", "comptime"}
@@ -1336,12 +1336,18 @@ for v in range(0, 3):
 
     funcs = ("<p>Use <code>puredef</code> when a function must not print, read input, write "
              "globals, call a native module or start a thread. Purity is checked at compile "
-             "time.</p>\n"
+             "time. Use <code>kerneldef</code> for the restricted kernel subset: no global "
+             "access, calls only to other kernel functions, and only integer, float and "
+             "List types. Kernels have their own IR and run on the CPU; the GPU backend "
+             "will consume the same IR.</p>\n"
              + pre('''def add(a: Int32, b: Int32) -> Int32
     return a + b
 
 puredef square(x: Int32) -> Int32
     return x * x
+
+kerneldef scale(x: Float32, factor: Float32) -> Float32
+    return x * factor
 
 class Counter:
     n: Int32
@@ -2387,6 +2393,8 @@ def function(...) -&gt; TYPE
     ...
 puredef function(...) -&gt; TYPE
     ...
+kerneldef function(...) -&gt; TYPE
+    ...
 struct Name:
     field: TYPE
 class Name:
@@ -2413,6 +2421,8 @@ parameters and its return value is the process exit code.</p>
 <pre><code>def name(param: TYPE = CONSTANT, ...) -&gt; RETURN_TYPE
     ...
 puredef name(param: TYPE) -&gt; RETURN_TYPE
+    ...
+kerneldef name(param: TYPE) -&gt; RETURN_TYPE
     ...</code></pre>
 <p>Every parameter has a type. Defaults must be constant expressions, a
 parameter without a default cannot follow one with a default, and a trailing
@@ -2423,6 +2433,12 @@ are called; there are no function values, lambdas, closures or name overloading.
 to impure functions. Local variables, including local containers and
 <code>self</code>, may still change. Pure builtins are <code>len</code>,
 <code>chr</code> and <code>dict_key</code>. A class's <code>__eq__</code> must be pure.</p>
+<p><code>kerneldef</code> is a separate function kind for numeric kernels. It
+may only use integer, float and <code>List</code> types, cannot read or write
+module variables, and can only call other <code>kerneldef</code> functions or
+the <code>len</code> builtin. It is not allowed on methods or inside another
+function. Kernel functions are lowered into their own IR module and currently
+execute on the CPU so a future GPU backend can consume that module directly.</p>
 <p>Calls take positional arguments, named arguments such as <code>f(b=2)</code>,
 and the spread forms <code>*xs</code> and <code>**opts</code>. A fixed
 parameter, a <code>*args: List[T]</code> parameter and a
@@ -2892,7 +2908,7 @@ def patch_existing():
     text = text.replace(
         '''  <p>A <code>.th</code> file is a list of top-level things. In any order:</p>
   <ul>
-    <li><code>def</code> and <code>puredef</code> functions</li>
+    <li><code>def</code>, <code>puredef</code> and <code>kerneldef</code> functions</li>
     <li><code>struct</code> types</li>
     <li><code>import</code> statements</li>
   </ul>
@@ -2900,7 +2916,7 @@ def patch_existing():
         '''  <p>A <code>.th</code> file is a list of top-level things. In any order:</p>
   <ul>
     <li>typed module variables with literal initializers</li>
-    <li><code>def</code> and <code>puredef</code> functions</li>
+    <li><code>def</code>, <code>puredef</code> and <code>kerneldef</code> functions</li>
     <li><code>struct</code> and <code>class</code> declarations</li>
     <li><code>thread</code> declarations and <code>comptime</code> constants</li>
     <li><code>import</code>, <code>from</code>, <code>lazyimport</code> and <code>lazyfrom</code> statements</li>
@@ -2909,7 +2925,7 @@ def patch_existing():
     )
     text = text.replace(
         'def if elif else while for in return and or not None class struct True False import from lazyimport lazyfrom as',
-        'def puredef if elif else while for in return break continue and or not None class struct True False thread on comptime import from lazyimport lazyfrom as',
+        'def puredef kerneldef if elif else while for in return break continue and or not None class struct True False thread on comptime import from lazyimport lazyfrom as',
     )
     patch_write(basics, text)
 

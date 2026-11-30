@@ -20,6 +20,7 @@ class FunctionDef(Node):
     pure: bool = False
     var_arg: tuple | None = None
     kw_arg: tuple | None = None
+    kernel: bool = False
 
     def __repr__(self):
         return (
@@ -27,6 +28,7 @@ class FunctionDef(Node):
             f"params={self.params}, "
             f"return_type={self.return_type}, "
             f"pure={self.pure}, "
+            f"kernel={self.kernel}, "
             f"body_len={len(self.body)}), "
             f"body={self.body}"
         )

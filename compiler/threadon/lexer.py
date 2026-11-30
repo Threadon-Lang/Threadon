@@ -18,6 +18,7 @@ class TokenType(Enum):
 
     DEF = auto()
     PUREDEF = auto()
+    KERNELDEF = auto()
     IF = auto()
     ELIF = auto()
     ELSE = auto()
@@ -94,6 +95,7 @@ class Token:
 KEYWORDS = {
     "def": TokenType.DEF,
     "puredef": TokenType.PUREDEF,
+    "kerneldef": TokenType.KERNELDEF,
     "if": TokenType.IF,
     "elif": TokenType.ELIF,
     "else": TokenType.ELSE,
