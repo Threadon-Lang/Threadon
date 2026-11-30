@@ -146,17 +146,17 @@ def main() -> Int32
     comptime = """\
 comptime N: Int32 = 1
 
-kerneldef bad() -> Int32
+kerneldef good() -> Int32
     return N
 
 def main() -> Int32
-    return bad()
+    return good()
 """
     for source in (read, write, mutate):
         with pytest.raises(Exception, match="may not access global variable 'g'"):
             compile_source(source, importer=Importer())
-    with pytest.raises(Exception, match="may not access global variable 'N'"):
-        compile_source(comptime, importer=Importer())
+    # comptime variables are inlined as constants, so they're allowed
+    compile_source(comptime, importer=Importer())
 
 
 def test_kerneldef_cannot_call_non_kernel_functions():
@@ -188,7 +188,6 @@ def main() -> Int32
     "ptype,value",
     [
         ("String", '"x"'),
-        ("Bool", "True"),
         ("Dict[String,Int32]", '{"a": 1}'),
     ],
 )
@@ -202,6 +201,17 @@ def test_kerneldef_rejects_non_kernel_types(ptype, value):
     )
     with pytest.raises(Exception, match="kerneldef return type must be"):
         compile_source(source, importer=Importer())
+
+
+def test_kerneldef_accepts_bool_return_type():
+    source = """\
+kerneldef is_positive(x: Int32) -> Bool
+    return x > 0
+
+def main() -> Int32
+    return 0
+"""
+    compile_source(source, importer=Importer())
 
 
 def test_kerneldef_checks_elif_conditions():

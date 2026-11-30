@@ -497,6 +497,7 @@ class SSABuilder:
 
         self.func_returns = {}
         self.func_params = {}
+        self.func_sigs = {}
 
         self.comptime_values = {}
         self.aliases = {}
@@ -799,7 +800,8 @@ class SSABuilder:
             self.emit_stmt(stmt)
 
 
-    def build_from_ast(self, ast, native_sigs=None, native_types=None):
+    def build_from_ast(self, ast, native_sigs=None, native_types=None, comptime_values=None):
+        self.comptime_values = comptime_values or {}
         for type_name, fields in (native_types or []):
             self.module.add_type(type_name, fields)
 
@@ -3494,6 +3496,17 @@ class SSABuilder:
         if isinstance(expr, VarExpr):
             if self._is_local_var(expr.name):
                 return self.get_var(expr.name)
+            if hasattr(self, 'comptime_values') and expr.name in self.comptime_values:
+                ctype, cval = self.comptime_values[expr.name]
+                v = self.new_temp(ctype)
+                self.current_block.add_instr(
+                    IRInstr(
+                        "const",
+                        [cval],
+                        result=v,
+                    )
+                )
+                return v
             if hasattr(self, 'module_var_names') and expr.name in self.module_var_names:
                 v = self.new_temp(self._type_of_module_var(expr.name))
                 self.current_block.add_instr(

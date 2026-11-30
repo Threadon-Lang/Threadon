@@ -83,14 +83,17 @@ def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, 
                 func.name: (func.params, func.return_type)
                 for func in kernel_funcs
             }
-            kernel_module = KernelIRBuilder().build_kernels(kernel_funcs)
-            normal_ast = [
-                node for node in merged if not any(node is k for k in kernel_funcs)
-            ]
             native_sigs = dict(kernel_sigs)
             native_exports = []
             native_types = []
+            comptime_values = {}
+            all_func_sigs = dict(kernel_sigs)
+            if hasattr(importer, '_main_parser') and importer._main_parser:
+                comptime_values.update(importer._main_parser.comptime_values)
             for mod in importer.modules():
+                if hasattr(mod, 'comptime_values'):
+                    comptime_values.update(mod.comptime_values)
+                all_func_sigs.update(mod.func_sigs)
                 if not mod.is_native:
                     continue
                 for export_name, ret, args in mod.exports:
@@ -104,8 +107,13 @@ def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, 
                     native_types.append(
                         (type_name, [(f.name, f.var_type) for f in fields])
                     )
+            kernel_module = KernelIRBuilder(comptime_values=comptime_values, native_sigs=all_func_sigs).build_kernels(kernel_funcs)
+            normal_ast = [
+                node for node in merged if not any(node is k for k in kernel_funcs)
+            ]
             module = SSABuilder().build_from_ast(
-                normal_ast, native_sigs=native_sigs, native_types=native_types
+                normal_ast, native_sigs=native_sigs, native_types=native_types,
+                comptime_values=comptime_values
             )
             module.kernels = kernel_module
             for kernel_func in kernel_module.ir_functions():

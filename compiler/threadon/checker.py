@@ -918,6 +918,12 @@ class PurityChecker:
             if func.name in self.pure_functions:
                 self.check_function(func)
 
+    @staticmethod
+    def _is_compiler_generated(name):
+        """Whether a variable name is compiler-generated (for-loop iterators)."""
+        return name.startswith("_it") and name[3:].isdigit() or \
+               name.startswith("_ix") and name[3:].isdigit()
+
     def check_function(self, func):
         self.func_name = func.name
         self.locals = {pname for pname, _, _ in func.params}
@@ -928,7 +934,8 @@ class PurityChecker:
     def _collect_locals(self, stmt):
         t = type(stmt).__name__
         if t == "VarDecl":
-            self.locals.add(stmt.name)
+            if not self._is_compiler_generated(stmt.name):
+                self.locals.add(stmt.name)
         elif t == "IfStmt":
             for inner in stmt.body:
                 self._collect_locals(inner)
@@ -998,6 +1005,8 @@ class PurityChecker:
                 )
 
     def _check_global_name(self, name):
+        if self._is_compiler_generated(name):
+            return
         if name in self.global_vars and name not in self.locals:
             self.error(
                 f"Pure function '{self.func_name}' may not write global variable "
@@ -1193,8 +1202,9 @@ class KernelChecker:
     without having to undo global access or arbitrary calls.
     """
 
-    KERNEL_BUILTINS = {"len"}
+    KERNEL_BUILTINS = {"len", "std.range"}
     LIST_METHODS = {"append", "pop", "insert", "remove"}
+    ITERATOR_METHODS = {"done", "value", "advance"}
 
     def __init__(self, native_functions=None, global_vars=None):
         self.native_functions = set(native_functions or ())
@@ -1210,7 +1220,7 @@ class KernelChecker:
         self.global_vars |= {
             node.name
             for node in ast
-            if type(node).__name__ in ("VarDecl", "ComptimeStmt")
+            if type(node).__name__ == "VarDecl"
         }
         self.kernel_functions = {
             func.name
@@ -1221,20 +1231,26 @@ class KernelChecker:
             if getattr(func, "kernel", False):
                 self.check_function(func)
 
+    @staticmethod
+    def _is_compiler_generated(name):
+        """Whether a variable name is compiler-generated (for-loop iterators)."""
+        return name.startswith("_it") and name[3:].isdigit() or \
+               name.startswith("_ix") and name[3:].isdigit()
+
     def _check_type(self, t, what):
-        if t in ALL_INT_TYPES or t in FLOAT_TYPES:
+        if t in ALL_INT_TYPES or t in FLOAT_TYPES or t == "Bool":
             return
         if is_list_type(t):
             self._check_type(t[5:-1], f"{what} element")
             return
         if is_union_type(t) and all(
-            member in ALL_INT_TYPES or member in FLOAT_TYPES
+            member in ALL_INT_TYPES or member in FLOAT_TYPES or member == "Bool"
             for member in union_members(t)
         ):
             return
         self.error(
             f"Kernel function '{self.func_name}' {what} must be an integer, "
-            f"float or List type, got '{t}'"
+            f"float, Bool or List type, got '{t}'"
         )
 
     def check_function(self, func):
@@ -1257,7 +1273,8 @@ class KernelChecker:
     def _collect_locals(self, stmt):
         t = type(stmt).__name__
         if t == "VarDecl":
-            self.locals.add(stmt.name)
+            if not self._is_compiler_generated(stmt.name):
+                self.locals.add(stmt.name)
         elif t == "IfStmt":
             for inner in stmt.body:
                 self._collect_locals(inner)
@@ -1280,18 +1297,21 @@ class KernelChecker:
             t = type(stmt).__name__
 
             if t == "VarDecl":
-                self._check_type(stmt.var_type, f"variable '{stmt.name}'")
+                if not self._is_compiler_generated(stmt.name):
+                    self._check_type(stmt.var_type, f"variable '{stmt.name}'")
                 self._check_expr(stmt.expr)
 
             elif t == "ReturnStmt":
                 self._check_expr(stmt.value)
 
             elif t == "Assign":
-                self._check_global_name(stmt.name)
+                if not self._is_compiler_generated(stmt.name):
+                    self._check_global_name(stmt.name)
                 self._check_expr(stmt.expr)
 
             elif t == "FieldAssign":
-                self._check_global_name(stmt.name)
+                if not self._is_compiler_generated(stmt.name):
+                    self._check_global_name(stmt.name)
                 self._check_expr(stmt.expr)
 
             elif t == "IndexAssign":
@@ -1389,15 +1409,22 @@ class KernelChecker:
 
         if t == "MethodCallExpr":
             obj_type = getattr(expr, "obj_type", None)
-            name = getattr(expr, "func_name", None)
+            func_name = getattr(expr, "func_name", None)
+            method = getattr(expr, "method", None)
             if isinstance(obj_type, str) and is_list_type(obj_type):
-                if name not in self.LIST_METHODS:
+                if method not in self.LIST_METHODS:
                     self.error(
                         f"Kernel function '{self.func_name}' may not call list "
-                        f"method '{name}'"
+                        f"method '{method}'"
+                    )
+            elif isinstance(obj_type, str) and obj_type == "std.Iterable":
+                if method not in self.ITERATOR_METHODS:
+                    self.error(
+                        f"Kernel function '{self.func_name}' may not call "
+                        f"iterator method '{method}'"
                     )
             else:
-                self._check_call_name(name)
+                self._check_call_name(func_name)
             self._check_global_expr(expr.obj)
             self._check_expr(expr.obj)
             for arg in expr.args:

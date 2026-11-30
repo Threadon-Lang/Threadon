@@ -258,6 +258,7 @@ class Parser:
         self._in_class = False
         self._in_function = False
         self._in_comptime = False
+        self._in_kerneldef = False
         self.return_type = None
         self.current_function = None
 
@@ -2507,6 +2508,7 @@ class Parser:
 
         self.current_function = func_name_q
         self._in_function = True
+        self._in_kerneldef = is_kernel
         saved_aliases = self._snapshot_import_aliases()
         self.push_scope()
         for pname, ptype, _ in params:
@@ -2518,6 +2520,7 @@ class Parser:
         self.pop_scope()  # parameter scope
         self._restore_import_aliases(saved_aliases, protected=set(saved_aliases[4]))
         self._in_function = False
+        self._in_kerneldef = False
         self.current_function = None
         self.return_type = None
 
@@ -3863,6 +3866,14 @@ class Parser:
                                       "Return statement"):
                 if not self._try_adapt_literal(expr, detected, self.return_type):
                     self.give_error(f"Expected {self.return_type}, got {detected}")
+            else:
+                # In kerneldef, implicit narrowing (e.g., Int64 -> Int32) is allowed
+                # but requires an explicit cast in the IR. Insert a cast expression.
+                if self._in_kerneldef and detected in ALL_INT_TYPES and self.return_type in ALL_INT_TYPES:
+                    detected_width = int(detected[3:]) if detected.startswith("Int") else int(detected[4:])
+                    return_width = int(self.return_type[3:]) if self.return_type.startswith("Int") else int(self.return_type[4:])
+                    if detected_width > return_width:
+                        expr = CastExpr(self.return_type, expr)
 
         return ReturnStmt(self.return_type, expr)
     def parse_break(self):
@@ -4049,6 +4060,16 @@ class Parser:
             self.give_error(
                 f"{what} expects type {target_type}, got {value_type}"
             )
+        # In kerneldef functions, allow implicit narrowing from larger
+        # integer types to smaller ones (e.g., Int64 -> Int32) when
+        # the value is not a literal that should be widened.
+        if self._in_kerneldef and value_type in ALL_INT_TYPES and target_type in ALL_INT_TYPES:
+            # Allow narrowing (larger -> smaller) but not widening (smaller -> larger)
+            # for non-literals. Literals are handled by the is_literal check below.
+            value_width = int(value_type[3:]) if value_type.startswith("Int") else int(value_type[4:])
+            target_width = int(target_type[3:]) if target_type.startswith("Int") else int(target_type[4:])
+            if value_width >= target_width:
+                return True
         return False
 
     def _adapt_container_part(self, expr, value_type, target_type, what):
@@ -4070,13 +4091,13 @@ class Parser:
         return False
     def _is_kernel_type(self, t):
         """Whether a type is allowed in a kerneldef signature."""
-        if t in ALL_INT_TYPES or t in FLOAT_TYPES:
+        if t in ALL_INT_TYPES or t in FLOAT_TYPES or t == "Bool":
             return True
         if is_list_type(t):
             return self._is_kernel_type(t[5:-1])
         if is_union_type(t):
             return all(
-                member in ALL_INT_TYPES or member in FLOAT_TYPES
+                member in ALL_INT_TYPES or member in FLOAT_TYPES or member == "Bool"
                 for member in union_members(t)
             )
         return False
@@ -4084,7 +4105,7 @@ class Parser:
     def _validate_kernel_type(self, t, what):
         if not self._is_kernel_type(t):
             self.give_error(
-                f"kerneldef {what} must be an integer, float or List type, got '{t}'"
+                f"kerneldef {what} must be an integer, float, Bool or List type, got '{t}'"
             )
 
     def _is_valid_type(self, t):

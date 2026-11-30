@@ -1140,6 +1140,7 @@ class Importer:
         module.var_exports = {
             node.name for node in ast if type(node).__name__ == "VarDecl"
         }
+        module.comptime_values = parser.comptime_values
 
         if (
             man is not None

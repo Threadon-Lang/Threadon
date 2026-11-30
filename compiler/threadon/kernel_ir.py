@@ -51,6 +51,15 @@ class KernelIRModule:
 class KernelIRBuilder(SSABuilder):
     """Lower kerneldef functions into a :class:`KernelIRModule`."""
 
+    def __init__(self, comptime_values=None, native_sigs=None):
+        cv = comptime_values or {}
+        super().__init__()
+        self.comptime_values = cv
+        if native_sigs:
+            for qname, (params, return_type) in native_sigs.items():
+                self.func_sigs[qname] = (params, return_type)
+                self.func_returns[qname] = return_type
+
     def build_kernels(self, funcs):
         for func in funcs:
             self._register_func(func)

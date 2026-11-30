@@ -151,8 +151,9 @@ def f() -> Int32
 
     f = get_func(module, "f")
     load = f.block_map["entry"].instructions[0]
-    assert load.op == "global_load"
-    assert load.args == ["base"]
+    # comptime variables are inlined as constants
+    assert load.op == "const"
+    assert load.args == [5]
     assert load.result.type == "Int32"
     assert f.block_map["entry"].terminator.args[0] is load.result
 
