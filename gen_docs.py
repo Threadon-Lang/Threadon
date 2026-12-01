@@ -14,7 +14,7 @@ KEYWORDS = {"import", "from", "lazyimport", "lazyfrom", "def", "puredef", "kerne
             "thread", "on", "comptime"}
 TYPES = {"Int8", "Int16", "Int32", "Int64", "Int256", "UInt8", "UInt16", "UInt32",
          "UInt64", "UInt256", "Float16", "Float32", "Float64", "Bool", "String",
-         "NoneType", "Int", "Float", "Number", "Builtin", "List", "Dict",
+         "NoneType", "Int", "Float", "Number", "Builtin", "List", "Dict", "SIMD",
          "Vec2", "Vec3", "IntStack", "IntQueue",
          "StackPop", "QueuePop", "IntSet", "StringIntMap", "IntStringMap",
          "IntLookup", "StringLookup"}
@@ -57,6 +57,7 @@ NAV_BEFORE = [
     ("reference.html", "Reference"), ("cheatsheet.html", "Cheatsheet"),
     ("cookbook.html", "Cookbook"), ("testing.html", "Testing"),
     ("diagnostics.html", "Diagnostics"), ("faq.html", "FAQ"),
+    ("simd.html", "SIMD"),
 ]
 NAV_AFTER = [
     ("cli.html", "CLI"), ("performance.html", "Performance"),
@@ -306,6 +307,55 @@ def main() -> Int32
     notes=[
         "Passing a list to a function copies it. A helper cannot resize the caller's list.",
         "Sorting and reversing allocate a new list; large lists cost time and memory.",
+    ],
+))
+
+LIBS.append(dict(
+    key="simd", title="SIMD", tag="fixed-length vector type",
+    desc="A built-in fixed-length vector type with element-wise arithmetic, comparisons, indexing and kerneldef support.",
+    intro=("<p><code>SIMD</code> is a fixed-length vector type defined as <code>SIMD[ElementType, Length]</code>. "
+           "Unlike <code>List</code>, a SIMD cannot be resized: it has a compile-time constant length and "
+           "no mutator methods. Elements are stored in a flat LLVM vector, so operations like "
+           "<code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>//</code>, <code>%</code> "
+           "and comparisons are lowered to single vector instructions. SIMD types can be nested, used in "
+           "<code>kerneldef</code> signatures, and passed by value with no garbage-collection overhead.</p>"
+           "<p>Allowed element types: all integer types (<code>Int8</code>..<code>Int256</code>, "
+           "<code>UInt8</code>..<code>UInt256</code>), all float types (<code>Float16</code>, "
+           "<code>Float32</code>, <code>Float64</code>), nested <code>SIMD</code>, and <code>Bool</code> "
+           "(for comparison results). Strings, structs, unions and <code>Dict</code> are not allowed.</p>"),
+    example='''def main() -> Int32
+    v: SIMD[Int32, 4] = [1, 2, 3, 4]
+    u: SIMD[Int32, 4] = [10, 20, 30, 40]
+    print(v + u)        # [11, 22, 33, 44]
+    print(v * u)        # [10, 40, 90, 160]
+    print(v < u)        # [true, true, true, true]
+    print(len(v))       # 4
+    v[1] = 99
+    print(v)            # [1, 99, 3, 4]
+    print(v[-1])        # 4 (negative index wraps)
+    return 0''',
+    output="[11, 22, 33, 44]\n[10, 40, 90, 160]\n[true, true, true, true]\n4\n[1, 99, 3, 4]\n4",
+    rows=[
+        ("<code>SIMD[Elem, N]</code>", "fixed-length vector type; <code>Elem</code> is an integer, float, <code>Bool</code> or nested <code>SIMD</code>"),
+        ("<code>len(v)</code>", "compile-time constant <code>Int64</code>"),
+        ("<code>v + u</code>, <code>v - u</code>, <code>v * u</code>", "element-wise arithmetic on integer or float SIMD"),
+        ("<code>v / u</code>, <code>v // u</code>, <code>v % u</code>", "division, floor division and remainder"),
+        ("<code>v < u</code>, <code>v <= u</code>, <code>v == u</code>, ...", "element-wise comparison producing <code>SIMD[Bool, N]</code>"),
+        ("<code>v[i]</code>", "read element <code>i</code>; negative index wraps from the end"),
+        ("<code>v[i] = x</code>", "write element <code>i</code>; produces new SIMD"),
+        ("<code>nested: SIMD[SIMD[Int32, 2], 3] = [[1,2],[3,4],[5,6]]</code>", "nested SIMD flattens to a single vector"),
+        ("<code>kerneldef add(a: SIMD[Int32, 4], b: SIMD[Int32, 4]) -> SIMD[Int32, 4]</code>", "SIMD allowed in kerneldef signatures"),
+        ("<code>print(v)</code>", "prints as <code>[elem0, elem1, ...]</code>"),
+    ],
+    notes=[
+        "SIMD has no <code>append</code>, <code>pop</code>, <code>insert</code> or <code>remove</code> — use <code>List</code> for dynamic collections.",
+        "Slicing (<code>v[a:b]</code>) is not supported; SIMD is fixed-length.",
+        "Exponentiation (<code>**</code>) is not supported on SIMD.",
+        "Mixed-type operations are rejected: both operands must have the exact same SIMD type.",
+        "Negative indices wrap Python-style: <code>v[-1]</code> is the last element. In <code>debug_mode=True</code> out-of-bounds is a runtime error; otherwise it returns garbage.",
+        "Nested SIMD flattens to a single LLVM vector: <code>SIMD[SIMD[Int32, 3], 2]</code> becomes <code><6 x i32></code>.",
+        "SIMD is a non-GC value type; no retain/release or copy-on-write occurs.",
+        "Use <code>Bool</code> as the element type to store comparison masks explicitly: <code>SIMD[Bool, 4]</code>.",
     ],
 ))
 

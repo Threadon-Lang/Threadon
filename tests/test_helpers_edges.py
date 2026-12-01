@@ -68,7 +68,7 @@ def test_printable_with_aggregates_and_nested_dict_without_comma():
     ("dict_key", ["Int32"], "expects 2 arguments, got 1"),
     ("chr", [42], "expects type Int32, got 42"),
     ("print", ["Point"], "cannot print a value of type Point"),
-    ("len", ["Bool"], "expects a String, List or Dict, got Bool"),
+    ("len", ["Bool"], "expects a String, List, Dict or SIMD, got Bool"),
     ("dict_key", ["List[Int32]", "Int64"], "expects a Dict, got List"),
 ])
 def test_builtin_signature_errors(func, args, needle):

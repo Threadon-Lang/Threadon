@@ -8,7 +8,11 @@ from .errors import ThreadonError, abort, compile_error
 from .builtins import (
     BUILTIN_SIGS,
     common_numeric_type,
+    is_simd_type,
     is_union_type,
+    simd_elem_and_size,
+    simd_flat_lanes,
+    simd_leaf_type,
     union_members,
 )
 from .to_high_ir import SSAValue, IRPhi
@@ -50,6 +54,7 @@ class LLVMIRCompiler:
         self.block_end_label = {}
         self.used_checked_pow_widths = set()
         self.used_list_print = set()
+        self.used_simd_print = set()
         self.used_dict_print = set()
         self.used_struct_print = set()
         self.used_union_print = set()
@@ -176,19 +181,24 @@ class LLVMIRCompiler:
         self._emit_native_declares()
 
         emitted_list = set()
+        emitted_simd = set()
         emitted_dict = set()
         emitted_struct = set()
         emitted_union = set()
         while True:
             p_list = set(self.used_list_print) - emitted_list
+            p_simd = set(self.used_simd_print) - emitted_simd
             p_dict = set(self.used_dict_print) - emitted_dict
             p_struct = set(self.used_struct_print) - emitted_struct
             p_union = set(self.used_union_print) - emitted_union
-            if not p_list and not p_dict and not p_struct and not p_union:
+            if not p_list and not p_simd and not p_dict and not p_struct and not p_union:
                 break
             for elem_t in p_list:
                 self._emit_list_str_helper(elem_t)
                 emitted_list.add(elem_t)
+            for simd_t in p_simd:
+                self._emit_simd_str_helper(simd_t)
+                emitted_simd.add(simd_t)
             for kv_t in p_dict:
                 self._emit_dict_str_helper(kv_t)
                 emitted_dict.add(kv_t)
@@ -363,6 +373,10 @@ class LLVMIRCompiler:
         if t.endswith("*"):
             self._register_nested_unions(t[:-1])
             return
+        if is_simd_type(t):
+            elem, _ = simd_elem_and_size(t)
+            self._register_nested_unions(elem)
+            return
         if t.startswith("List[") and t.endswith("]"):
             self._register_nested_unions(t[5:-1])
             return
@@ -417,6 +431,11 @@ class LLVMIRCompiler:
             return "i8*"
         if t == "NoneType":
             return "i8"
+        if is_simd_type(t):
+            # LLVM does not permit vectors of vectors: nested SIMD types are
+            # lowered to a single flat vector of the innermost scalar type.
+            leaf = simd_leaf_type(t)
+            return f"<{simd_flat_lanes(t)} x {self.to_llvm_type(leaf)}>"
         if isinstance(t, str) and t.startswith("List[") and t.endswith("]"):
             elem = self.to_llvm_type(t[5:-1])
             return f"{{ i64, i64, {elem}* }}"
@@ -1299,6 +1318,65 @@ class LLVMIRCompiler:
                 f"operator '{op}' is not supported for "
                 f"'{left.type}' and '{self._operand_type_name(right)}'"
             )
+        if is_simd_type(left.type):
+            if right.type != left.type:
+                raise compile_error(
+                    f"SIMD operands must have the same type, got "
+                    f"'{left.type}' and '{right.type}'"
+                )
+            elem, _ = simd_elem_and_size(left.type)
+            vec_type = self.to_llvm_type(left.type)
+            elem_llvm = self.to_llvm_type(elem)
+            elem_float = elem_llvm in FLOAT_LLVM_TYPES
+            elem_unsigned = self._is_unsigned(simd_leaf_type(left.type))
+            if elem_float and op in ("div", "floordiv", "mod"):
+                # Float SIMD div/floordiv/mod: element-wise via scalar intrinsics
+                # since vector intrinsics don't exist
+                lines = []
+                lanes = simd_flat_lanes(left.type)
+                if op == "div":
+                    # Vector fdiv is supported
+                    return [f"{res} = fdiv {vec_type} {l}, {r}"]
+                # For floordiv and mod, we need element-wise operations
+                # Emit: extract each lane, do scalar op, re-insert
+                current = "undef"
+                for i in range(lanes):
+                    lane_l = f"{res}_l{i}"
+                    lane_r = f"{res}_r{i}"
+                    lines.append(f"{lane_l} = extractelement {vec_type} {l}, i32 {i}")
+                    lines.append(f"{lane_r} = extractelement {vec_type} {r}, i32 {i}")
+                    if op == "floordiv":
+                        intrin = f"llvm.floor.{self._float_suffix(elem_llvm)}"
+                        self.used_intrinsics.add(intrin)
+                        div = f"{res}_div{i}"
+                        lines.append(f"{div} = fdiv {elem_llvm} {lane_l}, {lane_r}")
+                        fl = f"{res}_fl{i}"
+                        lines.append(f"{fl} = call {elem_llvm} @{intrin}({elem_llvm} {div})")
+                        dst = res if i == lanes - 1 else f"{res}_p{i}"
+                        lines.append(f"{dst} = insertelement {vec_type} {current}, {elem_llvm} {fl}, i32 {i}")
+                        current = dst
+                    elif op == "mod":
+                        mod = f"{res}_mod{i}"
+                        lines.append(f"{mod} = frem {elem_llvm} {lane_l}, {lane_r}")
+                        dst = res if i == lanes - 1 else f"{res}_p{i}"
+                        lines.append(f"{dst} = insertelement {vec_type} {current}, {elem_llvm} {mod}, i32 {i}")
+                        current = dst
+                return lines
+            simd_op = {
+                "add": "fadd" if elem_float else "add",
+                "sub": "fsub" if elem_float else "sub",
+                "mul": "fmul" if elem_float else "mul",
+                "div": "fdiv" if elem_float else ("udiv" if elem_unsigned else "sdiv"),
+                "floordiv": "udiv" if elem_unsigned else "sdiv",
+                "mod": "frem" if elem_float else ("urem" if elem_unsigned else "srem"),
+                "and": "and",
+                "or": "or",
+            }.get(op)
+            if simd_op is None:
+                raise compile_error(
+                    f"operator '{op}' is not supported for SIMD type '{left.type}'"
+                )
+            return [f"{res} = {simd_op} {vec_type} {l}, {r}"]
         is_float = ltype in FLOAT_LLVM_TYPES
         unsigned = self._is_unsigned(left.type)
 
@@ -2430,6 +2508,15 @@ class LLVMIRCompiler:
         if op == "list_slice":
             return self._emit_list_slice(res, instr)
 
+        if op == "simd_init":
+            return self._emit_simd_init(res, rtype, instr)
+
+        if op == "simd_get":
+            return self._emit_simd_get(res, instr)
+
+        if op == "simd_set":
+            return self._emit_simd_set(res, instr)
+
         if op == "select":
             return self._emit_select(res, instr)
         if op == "alloca":
@@ -2803,6 +2890,31 @@ class LLVMIRCompiler:
             raise compile_error(
                 f"operator '{op}' is not supported for '{left.type}' and '{self._operand_type_name(right)}'"
             )
+        if is_simd_type(left.type):
+            if right.type != left.type:
+                raise compile_error(
+                    f"SIMD operands must have the same type, got "
+                    f"'{left.type}' and '{right.type}'"
+                )
+            leaf = simd_leaf_type(left.type)
+            leaf_llvm = self.to_llvm_type(leaf)
+            leaf_float = leaf_llvm in FLOAT_LLVM_TYPES
+            leaf_unsigned = self._is_unsigned(leaf)
+            pred_map = {
+                "cmp_lt": "olt" if leaf_float else ("ult" if leaf_unsigned else "slt"),
+                "cmp_gt": "ogt" if leaf_float else ("ugt" if leaf_unsigned else "sgt"),
+                "cmp_le": "ole" if leaf_float else ("ule" if leaf_unsigned else "sle"),
+                "cmp_ge": "oge" if leaf_float else ("uge" if leaf_unsigned else "sge"),
+                "cmp_eq": "oeq" if leaf_float else "eq",
+                "cmp_ne": "une" if leaf_float else "ne",
+            }
+            pred = pred_map.get(op)
+            if pred is None:
+                raise compile_error(
+                    f"comparison '{op}' is not supported for SIMD type '{left.type}'"
+                )
+            cmp_op = "fcmp" if leaf_float else "icmp"
+            return f"{res} = {cmp_op} {pred} {ltype} {l}, {r}"
         if ltype == "i8*" and left.type == "String" and right.type == "String":
             self.used_c_runtime.add("strcmp")
             seq = f"{res}_seq"
@@ -2908,6 +3020,9 @@ class LLVMIRCompiler:
             self.used_c_runtime.add("strlen")
             obj_op = self.operand(obj)
             return [f"{res} = call i64 @strlen(i8* {obj_op})"]
+        if is_simd_type(obj_type):
+            _, count = simd_elem_and_size(obj_type)
+            return [f"{res} = add i64 0, {count}"]
         obj_llvm = self.to_llvm_type(obj_type)
         obj_op = self.operand(obj)
         return [f"{res} = extractvalue {obj_llvm} {obj_op}, 0"]
@@ -3001,6 +3116,14 @@ class LLVMIRCompiler:
             )
 
             return "%s", f"i8* {sel}"
+        if is_simd_type(arg.type):
+            tag = re.sub(r"[^A-Za-z0-9]", "_", arg.type)
+            self.used_simd_print.add(arg.type)
+            tmp = f"{res}_simd{i}"
+            lines.append(
+                f"{tmp} = call i8* @__threadon_simd_str_{tag}({atype} {val})"
+            )
+            return "%s", f"i8* {tmp}"
         if atype in ("i8", "i16", "i32", "i64"):
             if atype == "i64":
                 spec = "%llu" if unsigned else "%lld"
@@ -3813,6 +3936,141 @@ class LLVMIRCompiler:
             )
             out.append(f"  ret i8* {mstr}")
         out.extend(["}", ""])
+        for line in out:
+            self.out.append(line)
+
+    def _emit_simd_str_helper(self, simd_type):
+        vec_llvm = self.to_llvm_type(simd_type)
+        leaf = simd_leaf_type(simd_type)
+        leaf_llvm = self.to_llvm_type(leaf)
+        tag = re.sub(r"[^A-Za-z0-9]", "_", simd_type)
+        lanes = simd_flat_lanes(simd_type)
+        buf_size = 4096
+        self.used_c_runtime.update(["snprintf", "strlen"])
+        self.used_gc = True
+
+        tmp = 0
+
+        def fresh(base):
+            nonlocal tmp
+            tmp += 1
+            return f"%{base}{tmp}"
+
+        out = [
+            f"define i8* @__threadon_simd_str_{tag}({vec_llvm} %v) {{",
+            "entry:",
+            f"  %buf = call i8* @__threadon_gc_alloc(i64 {buf_size}, i64 0)",
+        ]
+
+        def write_at(off):
+            ptr = fresh("sp")
+            out.append(f"  {ptr} = getelementptr i8, i8* %buf, i64 {off}")
+            rem = fresh("srem")
+            self._emit_remaining_size(out, "  ", buf_size, off, rem)
+            return ptr, rem
+
+        def write_literal(text, offset=None):
+            if offset is None:
+                offset = fresh("soff")
+                out.append(f"  {offset} = call i64 @strlen(i8* %buf)")
+            off = offset
+            ptr, rem = write_at(off)
+            fmt = fresh("sfmt")
+            size = len(text) + 1
+            out.append(
+                f"  {fmt} = getelementptr inbounds [{size} x i8], [{size} x i8]* "
+                f"{self._string_global(text)}, i64 0, i64 0"
+            )
+            out.append(
+                f"  call i32 (i8*, i64, i8*, ...) @snprintf("
+                f"i8* {ptr}, i64 {rem}, i8* {fmt})"
+            )
+
+        def write_value(value):
+            off = fresh("voff")
+            out.append(f"  {off} = call i64 @strlen(i8* %buf)")
+            ptr, rem = write_at(off)
+            unsigned = self._is_unsigned(leaf)
+            arg = value
+            if leaf_llvm in ("i8", "i16", "i32", "i64"):
+                if leaf_llvm == "i64":
+                    fmt_text = "%llu" if unsigned else "%lld"
+                else:
+                    fmt_text = "%u" if unsigned else "%d"
+                    if leaf_llvm != "i32":
+                        ext = fresh("vext")
+                        op = "zext" if unsigned else "sext"
+                        out.append(f"  {ext} = {op} {leaf_llvm} {value} to i32")
+                        arg = ext
+            elif leaf_llvm in ("half", "float", "double"):
+                fmt_text = "%f"
+                if leaf_llvm != "double":
+                    ext = fresh("fe")
+                    out.append(f"  {ext} = fpext {leaf_llvm} {value} to double")
+                    arg = ext
+            elif leaf_llvm == "i1":
+                tptr = fresh("tptr")
+                fptr = fresh("fptr")
+                sel = fresh("tsel")
+                out.append(
+                    f"  {tptr} = getelementptr inbounds [5 x i8], [5 x i8]* "
+                    f"{self._string_global('true')}, i64 0, i64 0"
+                )
+                out.append(
+                    f"  {fptr} = getelementptr inbounds [6 x i8], [6 x i8]* "
+                    f"{self._string_global('false')}, i64 0, i64 0"
+                )
+                out.append(f"  {sel} = select i1 {value}, i8* {tptr}, i8* {fptr}")
+                arg = sel
+                fmt_text = "%s"
+            elif leaf_llvm == "i256":
+                self.used_bigint_helpers.add("u256" if unsigned else "i256")
+                helper = (
+                    "__threadon_to_string_u256" if unsigned
+                    else "__threadon_to_string_i256"
+                )
+                bigbuf = fresh("bigbuf")
+                bigptr = fresh("bigptr")
+                arg = fresh("bigstr")
+                out.append(f"  {bigbuf} = alloca [256 x i8], align 8")
+                out.append(
+                    f"  {bigptr} = getelementptr [256 x i8], [256 x i8]* {bigbuf}, i64 0, i64 0"
+                )
+                out.append(f"  {arg} = call i8* @{helper}(i256 {value}, i8* {bigptr})")
+                fmt_text = "%s"
+            else:
+                raise compile_error(
+                    f"SIMD print: unsupported element type '{leaf}'"
+                )
+            fmt = fresh("vfmt")
+            size = len(fmt_text) + 1
+            out.append(
+                f"  {fmt} = getelementptr inbounds [{size} x i8], [{size} x i8]* "
+                f"{self._string_global(fmt_text)}, i64 0, i64 0"
+            )
+            arg_type = "i8*" if fmt_text == "%s" else (
+                "double" if leaf_llvm in ("half", "float", "double") else
+                ("i64" if leaf_llvm == "i64" else
+                 ("i256" if leaf_llvm == "i256" else "i32"))
+            )
+            out.append(
+                f"  call i32 (i8*, i64, i8*, ...) @snprintf("
+                f"i8* {ptr}, i64 {rem}, i8* {fmt}, {arg_type} {arg})"
+            )
+
+        write_literal("[", "0")
+        for i in range(lanes):
+            if i:
+                write_literal(", ")
+            lane = fresh("lane")
+            out.append(
+                f"  {lane} = extractelement {vec_llvm} %v, i32 {i}"
+            )
+            write_value(lane)
+        write_literal("]")
+        out.append("  ret i8* %buf")
+        out.append("}")
+        out.append("")
         for line in out:
             self.out.append(line)
 
@@ -5038,6 +5296,211 @@ class LLVMIRCompiler:
         lines.append(f"{v0} = insertvalue {llvm_type} undef, i64 {cnt}, 0")
         lines.append(f"{v1} = insertvalue {llvm_type} {v0}, i64 {cnt}, 1")
         lines.append(f"{res} = insertvalue {llvm_type} {v1}, {elem_llvm}* {ndata}, 2")
+        return lines
+
+    def _simd_flatten_values(self, values, lines):
+        """Flatten SIMD operands into leaf scalars, emitting extractelements."""
+        flat = []
+        for val in values:
+            if is_simd_type(val.type):
+                vec_type = self.to_llvm_type(val.type)
+                scalar_type = self.to_llvm_type(simd_leaf_type(val.type))
+                operand = self.operand(val, materialize=False)
+                for i in range(simd_flat_lanes(val.type)):
+                    lane = self._fresh_reg("simdlane")
+                    lines.append(
+                        f"{lane} = extractelement {vec_type} {operand}, i32 {i}"
+                    )
+                    flat.append((lane, scalar_type))
+            else:
+                flat.append((self.operand(val, materialize=False), self.to_llvm_type(val.type)))
+        return flat
+
+    def _emit_simd_init(self, res, rtype, instr):
+        simd_type = instr.result.type
+        vec_type = rtype or self.to_llvm_type(simd_type)
+        scalar_type = self.to_llvm_type(simd_leaf_type(simd_type))
+        lines = []
+        flat = self._simd_flatten_values(instr.args[2:], lines)
+        expected = simd_flat_lanes(simd_type)
+        if len(flat) != expected:
+            raise compile_error(
+                f"SIMD literal requires exactly {expected} lanes, got {len(flat)}"
+            )
+        current = "undef"
+        for i, (lane, _) in enumerate(flat):
+            dst = res if i == expected - 1 else f"{res}_in{i}"
+            lines.append(
+                f"{dst} = insertelement {vec_type} {current}, {scalar_type} {lane}, i32 {i}"
+            )
+            current = dst
+        return lines
+
+    def _emit_simd_get(self, res, instr):
+        obj, idx = instr.args
+        obj_type = obj.type
+        elem_type, simd_size = simd_elem_and_size(obj_type)
+        vec_type = self.to_llvm_type(obj_type)
+        scalar_type = self.to_llvm_type(simd_leaf_type(obj_type))
+        lines = []
+        idx64 = self._emit_idx64_lines(
+            res, "simd", idx, lines,
+            "Error: SIMD index out of bounds\n",
+            f"SIMD index on {obj_type}",
+        )
+        idx_llvm = self.to_llvm_type(idx.type)
+        idx_op = self.operand(idx)
+        base = res.lstrip("%")
+        # Bounds check: handle negative indices Python-style (wrap around)
+        if self.debug_mode:
+            self.used_c_runtime.add("exit")
+            msg = "Error: SIMD index out of bounds\n"
+            msg_global = self._string_global(msg)
+            msg_size = len(msg.encode("utf-8")) + 1
+            ctx = self._string_global(f"SIMD index on {obj_type}")
+            base = res.lstrip("%")
+            bad = f"{base}_oob"
+            ok = f"{base}_ok"
+            oob = f"%{base}_oobc"
+            if self._is_unsigned(idx.type):
+                lines.append(f"{oob} = icmp uge i64 {idx64}, {simd_size}")
+                lines.append(f"br i1 {oob}, label %{bad}, label %{ok}")
+            else:
+                neg = f"%{base}_neg"
+                lines.append(f"{neg} = icmp slt {idx_llvm} {idx_op}, 0")
+                lines.append(f"br i1 {neg}, label %{bad}, label %chk_{base}")
+                lines.append(f"chk_{base}:")
+                lines.append(f"{oob} = icmp uge i64 {idx64}, {simd_size}")
+                lines.append(f"br i1 {oob}, label %{bad}, label %{ok}")
+            lines.append(f"{bad}:")
+            lines.append(
+                f"  %{base}_emsg = getelementptr inbounds "
+                f"[{msg_size} x i8], [{msg_size} x i8]* {msg_global}, i64 0, i64 0"
+            )
+            lines.append(
+                f"  call void @__threadon_debug_error(i8* %{base}_emsg, i8* {ctx})"
+            )
+            lines.append("  unreachable")
+            lines.append(f"{ok}:")
+            lines.append(f"  br label %after_bounds_{base}")
+            lines.append(f"after_bounds_{base}:")
+        # For non-debug, apply Python-style negative index wrap-around
+        unsigned = self._is_unsigned(idx.type)
+        if not self.debug_mode and not unsigned:
+            neg_check = f"%{base}_negc"
+            pos_idx = f"%{base}_pos"
+            lines.append(f"{neg_check} = icmp slt {idx_llvm} {idx_op}, 0")
+            lines.append(
+                f"{pos_idx} = select i1 {neg_check}, "
+                f"i64 {simd_size}, i64 0"
+            )
+            adj_idx = f"%{base}_adj"
+            lines.append(f"{adj_idx} = add i64 {idx64}, {pos_idx}")
+            idx64 = adj_idx
+        inner_lanes = simd_flat_lanes(elem_type) if is_simd_type(elem_type) else 1
+        base_mul = f"{res}_base"
+        lines.append(f"{base_mul} = mul i64 {idx64}, {inner_lanes}")
+        obj_op = self.operand(obj, materialize=False)
+        if inner_lanes == 1:
+            lines.append(
+                f"{res} = extractelement {vec_type} {obj_op}, i64 {base_mul}"
+            )
+            return lines
+        result_vec = self.to_llvm_type(elem_type)
+        current = "undef"
+        for j in range(inner_lanes):
+            off = f"{res}_off{j}"
+            lines.append(f"{off} = add i64 {base_mul}, {j}")
+            lane = f"{res}_lane{j}"
+            lines.append(
+                f"{lane} = extractelement {vec_type} {obj_op}, i64 {off}"
+            )
+            dst = res if j == inner_lanes - 1 else f"{res}_part{j}"
+            lines.append(
+                f"{dst} = insertelement {result_vec} {current}, {scalar_type} {lane}, i32 {j}"
+            )
+            current = dst
+        return lines
+
+    def _emit_simd_set(self, res, instr):
+        obj, idx, val = instr.args
+        obj_type = obj.type
+        elem_type, simd_size = simd_elem_and_size(obj_type)
+        vec_type = self.to_llvm_type(obj_type)
+        scalar_type = self.to_llvm_type(simd_leaf_type(obj_type))
+        lines = []
+        idx64 = self._emit_idx64_lines(
+            res, "simds", idx, lines,
+            "Error: SIMD index out of bounds\n",
+            f"SIMD index on {obj_type}",
+        )
+        idx_llvm = self.to_llvm_type(idx.type)
+        idx_op = self.operand(idx)
+        base = res.lstrip("%")
+        # Bounds check: handle negative indices Python-style (wrap around)
+        if self.debug_mode:
+            self.used_c_runtime.add("exit")
+            msg = "Error: SIMD index out of bounds\n"
+            msg_global = self._string_global(msg)
+            msg_size = len(msg.encode("utf-8")) + 1
+            ctx = self._string_global(f"SIMD index on {obj_type}")
+            bad = f"{base}_oob"
+            ok = f"{base}_ok"
+            oob = f"%{base}_oobc"
+            if self._is_unsigned(idx.type):
+                lines.append(f"{oob} = icmp uge i64 {idx64}, {simd_size}")
+                lines.append(f"br i1 {oob}, label %{bad}, label %{ok}")
+            else:
+                neg = f"%{base}_neg"
+                lines.append(f"{neg} = icmp slt {idx_llvm} {idx_op}, 0")
+                lines.append(f"br i1 {neg}, label %{bad}, label %chk_{base}")
+                lines.append(f"chk_{base}:")
+                lines.append(f"{oob} = icmp uge i64 {idx64}, {simd_size}")
+                lines.append(f"br i1 {oob}, label %{bad}, label %{ok}")
+            lines.append(f"{bad}:")
+            lines.append(
+                f"  %{base}_emsg = getelementptr inbounds "
+                f"[{msg_size} x i8], [{msg_size} x i8]* {msg_global}, i64 0, i64 0"
+            )
+            lines.append(
+                f"  call void @__threadon_debug_error(i8* %{base}_emsg, i8* {ctx})"
+            )
+            lines.append("  unreachable")
+            lines.append(f"{ok}:")
+            lines.append(f"  br label %after_bounds_{base}")
+            lines.append(f"after_bounds_{base}:")
+        # For non-debug, apply Python-style negative index wrap-around
+        unsigned = self._is_unsigned(idx.type)
+        if not self.debug_mode and not unsigned:
+            neg_check = f"%{base}_negc"
+            pos_idx = f"%{base}_pos"
+            lines.append(f"{neg_check} = icmp slt {idx_llvm} {idx_op}, 0")
+            lines.append(
+                f"{pos_idx} = select i1 {neg_check}, "
+                f"i64 {simd_size}, i64 0"
+            )
+            adj_idx = f"%{base}_adj"
+            lines.append(f"{adj_idx} = add i64 {idx64}, {pos_idx}")
+            idx64 = adj_idx
+        inner_lanes = simd_flat_lanes(val.type) if is_simd_type(val.type) else 1
+        base_mul = f"{res}_base"
+        lines.append(f"{base_mul} = mul i64 {idx64}, {inner_lanes}")
+        current = self.operand(obj, materialize=False)
+        if inner_lanes == 1:
+            lines.append(
+                f"{res} = insertelement {vec_type} {current}, "
+                f"{scalar_type} {self.operand(val, materialize=False)}, i64 {base_mul}"
+            )
+            return lines
+        flat = self._simd_flatten_values([val], lines)
+        for j, (lane, _) in enumerate(flat):
+            off = f"{res}_off{j}"
+            lines.append(f"{off} = add i64 {base_mul}, {j}")
+            dst = res if j == len(flat) - 1 else f"{res}_part{j}"
+            lines.append(
+                f"{dst} = insertelement {vec_type} {current}, {scalar_type} {lane}, i64 {off}"
+            )
+            current = dst
         return lines
 
     def _emit_wide_index_guard(self, res, tag, idx, lines, msg, ctx):

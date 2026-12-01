@@ -5,7 +5,9 @@ from .builtins import (
     BUILTIN_SIGS,
     FLOAT_TYPES,
     is_list_type,
+    is_simd_type,
     is_union_type,
+    simd_elem_and_size,
     union_members,
 )
 from .errors import abort, report_warning
@@ -1243,6 +1245,12 @@ class KernelChecker:
         if is_list_type(t):
             self._check_type(t[5:-1], f"{what} element")
             return
+        if is_simd_type(t):
+            elem, size = simd_elem_and_size(t)
+            self._check_type(elem, f"{what} element")
+            if size is None or size <= 0:
+                self.error(f"SIMD length must be positive in {what}")
+            return
         if is_union_type(t) and all(
             member in ALL_INT_TYPES or member in FLOAT_TYPES or member == "Bool"
             for member in union_members(t)
@@ -1250,7 +1258,7 @@ class KernelChecker:
             return
         self.error(
             f"Kernel function '{self.func_name}' {what} must be an integer, "
-            f"float, Bool or List type, got '{t}'"
+            f"float, Bool, List or SIMD type, got '{t}'"
         )
 
     def check_function(self, func):

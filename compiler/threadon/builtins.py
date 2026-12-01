@@ -21,6 +21,99 @@ def is_dict_type(t):
     return t.startswith("Dict[") and t.endswith("]")
 
 
+def _split_top_level(text, sep=","):
+    """Split ``text`` on ``sep`` occurrences outside brackets/angle brackets."""
+    parts = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(text):
+        if ch in "[<":
+            depth += 1
+        elif ch in "]>":
+            depth -= 1
+        elif ch == sep and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def is_simd_type(t):
+    """Whether ``t`` is a SIMD type string (e.g. ``SIMD[Int32,4]``)."""
+    if not isinstance(t, str):
+        return False
+    return (
+        t.startswith("SIMD[") and t.endswith("]")
+    ) or (
+        t.startswith("simd<") and t.endswith(">")
+    )
+
+
+def simd_elem_and_size(t):
+    """Return ``(element_type, size)`` for a SIMD type, or ``(None, None)``."""
+    if not is_simd_type(t):
+        return None, None
+    if t.startswith("SIMD["):
+        inner = t[5:-1]
+    else:  # legacy ``simd<T, N>`` spelling
+        inner = t[5:-1]
+    parts = _split_top_level(inner)
+    if len(parts) != 2:
+        return None, None
+    try:
+        size = int(parts[1].strip())
+    except (TypeError, ValueError):
+        return None, None
+    return parts[0].strip(), size
+
+
+def simd_shape(t):
+    """Lane counts of a SIMD type, outermost first."""
+    if not is_simd_type(t):
+        return ()
+    elem, size = simd_elem_and_size(t)
+    return (size,) + simd_shape(elem)
+
+
+def simd_flat_lanes(t):
+    """Total number of scalar lanes when a SIMD type is flattened."""
+    shape = simd_shape(t)
+    lanes = 1
+    for size in shape:
+        lanes *= size
+    return lanes
+
+
+def simd_leaf_type(t):
+    """Scalar element type at the innermost level of a SIMD type."""
+    while is_simd_type(t):
+        t, _ = simd_elem_and_size(t)
+    return t
+
+
+def simd_with_leaf(t, leaf):
+    """Replace the innermost element type of a SIMD type with ``leaf``."""
+    if not is_simd_type(t):
+        return leaf
+    elem, size = simd_elem_and_size(t)
+    return f"SIMD[{simd_with_leaf(elem, leaf)},{size}]"
+
+
+def is_valid_simd_type(t, allow_bool=False):
+    """Validate a SIMD type and its (possibly nested) element type."""
+    if not is_simd_type(t):
+        return False
+    elem, size = simd_elem_and_size(t)
+    if elem is None or size is None or size <= 0:
+        return False
+    if is_simd_type(elem):
+        return is_valid_simd_type(elem, allow_bool=allow_bool)
+    allowed = set(ALL_INT_TYPES) | set(FLOAT_TYPES)
+    if allow_bool:
+        allowed.add("Bool")
+    return elem in allowed
+
+
 def dict_kv_types(t):
     inner = t[5:-1]
     comma_idx = None
@@ -140,6 +233,8 @@ def _is_printable(t, aggregate_types=None):
         )
     if aggregate_types and t in aggregate_types:
         return True
+    if is_simd_type(t):
+        return _is_printable(simd_leaf_type(t), aggregate_types)
     if isinstance(t, str) and t.startswith("List[") and t.endswith("]"):
         return _is_printable(t[5:-1], aggregate_types)
     if isinstance(t, str) and t.startswith("Dict[") and t.endswith("]"):
@@ -198,9 +293,9 @@ def builtin_return_type(func_name, arg_types, aggregate_types=None):
         for arg_type in arg_types:
             if arg_type == "String":
                 continue
-            if not (is_list_type(arg_type) or is_dict_type(arg_type)):
+            if not (is_list_type(arg_type) or is_dict_type(arg_type) or is_simd_type(arg_type)):
                 raise ValueError(
-                    f"Function 'len' expects a String, List or Dict, got {arg_type}"
+                    f"Function 'len' expects a String, List, Dict or SIMD, got {arg_type}"
                 )
         return "Int64"
 

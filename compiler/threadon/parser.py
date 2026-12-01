@@ -12,7 +12,11 @@ from .builtins import (
     is_dict_type,
     is_group,
     is_list_type,
+    is_simd_type,
     is_union_type,
+    is_valid_simd_type,
+    simd_elem_and_size,
+    simd_with_leaf,
     union_members,
     union_str,
 )
@@ -911,6 +915,72 @@ class Parser:
                     f"List element type cannot be a type group in {ctx}"
                 )
             return f"List[{elem_type}]", end + 1
+
+        simd_open = None
+        simd_close = None
+        if tok.type == TokenType.IDENT and tok.value in ("SIMD", "simd"):
+            if start + 1 >= len(tokens):
+                self.give_error("Expected '[' after 'SIMD' in type")
+            if tokens[start + 1].type == TokenType.LBRACKET:
+                simd_open, simd_close = TokenType.LBRACKET, TokenType.RBRACKET
+            elif tok.value == "simd" and tokens[start + 1].type == TokenType.LT:
+                # Legacy ``simd<T, N>`` spelling is accepted as an alias.
+                simd_open, simd_close = TokenType.LT, TokenType.GT
+            else:
+                self.give_error("Expected '[' after 'SIMD' in type")
+
+            depth = 0
+            end = None
+            for k in range(start + 1, len(tokens)):
+                if tokens[k].type == simd_open:
+                    depth += 1
+                elif tokens[k].type == simd_close:
+                    depth -= 1
+                    if depth == 0:
+                        end = k
+                        break
+            if end is None:
+                self.give_error("Unmatched '[' in SIMD type")
+
+            inner_tokens = tokens[start + 2:end]
+            comma_idx = None
+            depth = 0
+            for ci, ct in enumerate(inner_tokens):
+                if ct.type in (TokenType.LBRACKET, TokenType.LT):
+                    depth += 1
+                elif ct.type in (TokenType.RBRACKET, TokenType.GT):
+                    depth -= 1
+                elif ct.type == TokenType.COMMA and depth == 0:
+                    comma_idx = ci
+                    break
+            if comma_idx is None:
+                self.give_error("SIMD type requires two parameters: SIMD[Type, Length]")
+
+            elem_type, _ = self.parse_type_from_tokens(
+                inner_tokens[:comma_idx], ctx, 0, allow_union=True
+            )
+            size_tokens = inner_tokens[comma_idx + 1:]
+            if len(size_tokens) != 1 or size_tokens[0].type != TokenType.NUMBER:
+                self.give_error("SIMD length must be a positive integer literal")
+            try:
+                size = int(size_tokens[0].value)
+            except (TypeError, ValueError):
+                self.give_error("SIMD length must be a positive integer literal")
+            if size <= 0:
+                self.give_error("SIMD length must be positive")
+
+            allowed = (
+                elem_type in ALL_INT_TYPES
+                or elem_type in FLOAT_TYPES
+                or is_simd_type(elem_type)
+                or elem_type == "Bool"
+            )
+            if not allowed:
+                self.give_error(
+                    f"SIMD element type must be SIMD, an integer, a float, or Bool, "
+                    f"got '{elem_type}'"
+                )
+            return f"SIMD[{elem_type},{size}]", end + 1
 
         if tok.type == TokenType.IDENT and tok.value == "Dict":
             if start + 1 >= len(tokens) or tokens[start + 1].type != TokenType.LBRACKET:
@@ -3358,6 +3428,11 @@ class Parser:
                 if not self._is_integer_type(index_type):
                     self.give_error(f"String index must be an integer, got {index_type}")
                 return "String"
+            if is_simd_type(obj_type):
+                if not self._is_integer_type(index_type):
+                    self.give_error(f"SIMD index must be an integer, got {index_type}")
+                elem_type, _ = simd_elem_and_size(obj_type)
+                return elem_type
             self.give_error(f"'{obj_type}' is not indexable")
         if t == "SliceExpr":
             obj_type = self.detect_expr_type(expr.obj)
@@ -3369,6 +3444,8 @@ class Parser:
                 end_type = self.detect_expr_type(expr.end)
                 if not self._is_integer_type(end_type):
                     self.give_error(f"Slice end must be an integer, got {end_type}")
+            if is_simd_type(obj_type):
+                self.give_error("SIMD values have a fixed length and cannot be sliced")
             if isinstance(obj_type, str) and obj_type.startswith("List["):
                 return obj_type
             if isinstance(obj_type, str) and obj_type == "String":
@@ -3526,6 +3603,18 @@ class Parser:
             left = self.detect_expr_type(expr.left)
             right = self.detect_expr_type(expr.right)
 
+            if is_simd_type(left) or is_simd_type(right):
+                if left != right:
+                    self.give_error(
+                        f"SIMD operator '{expr.op}' requires matching types, "
+                        f"got '{left}' and '{right}'"
+                    )
+                if expr.op in ("+", "-", "*", "/", "//", "%"):
+                    return left
+                if expr.op in ("<", ">", "<=", ">=", "==", "!="):
+                    return simd_with_leaf(left, "Bool")
+                self.give_error(f"SIMD does not support operator '{expr.op}'")
+
             if is_union_type(left) or is_union_type(right):
                 lms = union_members(left) if is_union_type(left) else [left]
                 rms = union_members(right) if is_union_type(right) else [right]
@@ -3648,6 +3737,16 @@ class Parser:
                     obj_type[5:-1],
                 )
                 return obj_type
+
+            if is_simd_type(obj_type):
+                if expr.method in ("append", "pop", "insert", "remove", "clear", "extend"):
+                    self.give_error(
+                        f"SIMD has a fixed length and cannot be resized "
+                        f"with '{expr.method}'"
+                    )
+                self.give_error(
+                    f"SIMD has no method '{expr.method}'. Use v[i] to access lanes"
+                )
 
             if obj_type not in self.class_defs:
                 self.give_error(
@@ -4095,6 +4194,9 @@ class Parser:
             return True
         if is_list_type(t):
             return self._is_kernel_type(t[5:-1])
+        if is_simd_type(t):
+            elem, _ = simd_elem_and_size(t)
+            return self._is_kernel_type(elem)
         if is_union_type(t):
             return all(
                 member in ALL_INT_TYPES or member in FLOAT_TYPES or member == "Bool"
@@ -4105,7 +4207,7 @@ class Parser:
     def _validate_kernel_type(self, t, what):
         if not self._is_kernel_type(t):
             self.give_error(
-                f"kerneldef {what} must be an integer, float, Bool or List type, got '{t}'"
+                f"kerneldef {what} must be an integer, float, Bool, List or SIMD type, got '{t}'"
             )
 
     def _is_valid_type(self, t):
@@ -4123,6 +4225,8 @@ class Parser:
             return True
         if t in self.class_import_aliases.values():
             return True
+        if is_simd_type(t):
+            return is_valid_simd_type(t, allow_bool=True)
         if isinstance(t, str) and t.startswith("List[") and t.endswith("]"):
             return self._is_valid_type(t[5:-1])
         if isinstance(t, str) and t.startswith("Dict[") and t.endswith("]"):
@@ -4284,6 +4388,18 @@ class Parser:
                     node, node_type, candidate, promote_num=promote_num
                 )
             return False
+        if is_simd_type(want_type) and type(node).__name__ == "ListLiteralExpr":
+            simd_elem, simd_size = simd_elem_and_size(want_type)
+            if simd_elem is None or len(node.elements) != simd_size:
+                return False
+            for elem in node.elements:
+                et = self.detect_expr_type(elem)
+                if et != simd_elem and not self._try_adapt_literal_inner(
+                    elem, et, simd_elem, promote_num=True
+                ):
+                    return False
+            node.type = want_type
+            return True
         if (
             isinstance(node_type, str)
             and node_type.startswith("List[")

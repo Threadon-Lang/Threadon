@@ -5,7 +5,10 @@ from .builtins import (
     BUILTIN_SIGS,
     FLOAT_TYPES,
     common_numeric_type,
+    is_simd_type,
     is_union_type,
+    simd_elem_and_size,
+    simd_with_leaf,
     union_members,
     union_str,
 )
@@ -137,6 +140,22 @@ class IRInstr:
                     f"{self.result.type} = {inner}"
                 )
 
+            return inner
+
+        if self.op == "simd_init":
+            inner = f"simd_init {self.args[0]},{self.args[1]} ["
+            inner += ", ".join(a.name for a in self.args[2:])
+            inner += "]"
+            if isinstance(self.result, SSAValue):
+                return f"{self.result.name}: {self.result.type} = {inner}"
+            return inner
+
+        if self.op in ("simd_get", "simd_set"):
+            inner = f"{self.op} {self.args[0].name}[{self.args[1].name}]"
+            if self.op == "simd_set":
+                inner += f" = {self.args[2].name}"
+            if isinstance(self.result, SSAValue):
+                return f"{self.result.name}: {self.result.type} = {inner}"
             return inner
 
         if self.op == "dict_init":
@@ -1804,6 +1823,8 @@ class SSABuilder:
                 key_type, value_type = self._dict_types(base.type)
                 idx = self._wrap_union(idx, key_type)
                 value = self._wrap_union(value, value_type)
+            elif is_simd_type(base.type):
+                pass
             elif isinstance(base.type, str) and base.type.startswith("List["):
                 value_type = base.type[5:-1]
                 value = self._wrap_union(value, value_type)
@@ -1819,6 +1840,14 @@ class SSABuilder:
                 self.current_block.add_instr(
                     IRInstr(
                         "dict_set",
+                        [base, idx, value],
+                        result=new,
+                    )
+                )
+            elif is_simd_type(base.type):
+                self.current_block.add_instr(
+                    IRInstr(
+                        "simd_set",
                         [base, idx, value],
                         result=new,
                     )
@@ -3591,6 +3620,36 @@ class SSABuilder:
                 )
                 return v
 
+            if is_simd_type(left.type) or is_simd_type(right.type):
+                if left.type != right.type:
+                    raise compile_error(
+                        f"SIMD operator '{expr.op}' requires matching types, "
+                        f"got '{left.type}' and '{right.type}'",
+                        line=getattr(expr, "lineno", None),
+                    )
+                simd_ops = {
+                    "+": "add", "-": "sub", "*": "mul", "/": "div",
+                    "//": "floordiv", "%": "mod",
+                    "<": "cmp_lt", ">": "cmp_gt", "<=": "cmp_le",
+                    ">=": "cmp_ge", "==": "cmp_eq", "!=": "cmp_ne",
+                }
+                if expr.op not in simd_ops:
+                    raise compile_error(
+                        f"SIMD does not support operator '{expr.op}'",
+                        line=getattr(expr, "lineno", None),
+                    )
+                op = simd_ops[expr.op]
+                vtype = (
+                    simd_with_leaf(left.type, "Bool")
+                    if op.startswith("cmp_")
+                    else left.type
+                )
+                v = self.new_temp(vtype)
+                self.current_block.add_instr(
+                    IRInstr(op, [left, right], result=v)
+                )
+                return v
+
             op_map = {
                 "<": "cmp_lt",
                 ">": "cmp_gt",
@@ -3788,6 +3847,24 @@ class SSABuilder:
                 for e in expr.elements
             ]
 
+            if expr.type is not None and is_simd_type(expr.type):
+                simd_elem, simd_size = simd_elem_and_size(expr.type)
+                if len(elems) != simd_size:
+                    raise compile_error(
+                        f"SIMD literal requires exactly {simd_size} elements, "
+                        f"got {len(elems)}",
+                        line=getattr(expr, "lineno", None),
+                    )
+                v = self.new_temp(expr.type)
+                self.current_block.add_instr(
+                    IRInstr(
+                        "simd_init",
+                        [simd_elem, str(simd_size)] + elems,
+                        result=v,
+                    )
+                )
+                return v
+
             if (
                 expr.type is not None
                 and expr.type.startswith("List[")
@@ -3887,6 +3964,14 @@ class SSABuilder:
             )
 
             obj_type = obj.type
+
+            if is_simd_type(obj_type):
+                elem_type, _ = simd_elem_and_size(obj_type)
+                v = self.new_temp(elem_type)
+                self.current_block.add_instr(
+                    IRInstr("simd_get", [obj, idx], result=v)
+                )
+                return v
 
             if (
                 isinstance(obj_type, str)
