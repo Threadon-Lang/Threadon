@@ -13,10 +13,14 @@ from .builtins import (
     is_group,
     is_list_type,
     is_simd_type,
+    is_simdmatrix_type,
     is_union_type,
     is_valid_simd_type,
+    is_valid_simdmatrix_type,
     simd_elem_and_size,
+    simd_leaf_type,
     simd_with_leaf,
+    simdmatrix_elem_width_rows,
     union_members,
     union_str,
 )
@@ -981,6 +985,85 @@ class Parser:
                     f"got '{elem_type}'"
                 )
             return f"SIMD[{elem_type},{size}]", end + 1
+
+        simdmatrix_open = None
+        simdmatrix_close = None
+        if tok.type == TokenType.IDENT and tok.value == "SIMDMatrix":
+            if start + 1 >= len(tokens):
+                self.give_error("Expected '[' after 'SIMDMatrix' in type")
+            if tokens[start + 1].type == TokenType.LBRACKET:
+                simdmatrix_open, simdmatrix_close = TokenType.LBRACKET, TokenType.RBRACKET
+            else:
+                self.give_error("Expected '[' after 'SIMDMatrix' in type")
+
+            depth = 0
+            end = None
+            for k in range(start + 1, len(tokens)):
+                if tokens[k].type == simdmatrix_open:
+                    depth += 1
+                elif tokens[k].type == simdmatrix_close:
+                    depth -= 1
+                    if depth == 0:
+                        end = k
+                        break
+            if end is None:
+                self.give_error("Unmatched '[' in SIMDMatrix type")
+
+            inner_tokens = tokens[start + 2:end]
+            # SIMDMatrix has 3 parameters: element type, vector width, row count
+            comma_indices = []
+            depth = 0
+            for ci, ct in enumerate(inner_tokens):
+                if ct.type in (TokenType.LBRACKET, TokenType.LT):
+                    depth += 1
+                elif ct.type in (TokenType.RBRACKET, TokenType.GT):
+                    depth -= 1
+                elif ct.type == TokenType.COMMA and depth == 0:
+                    comma_indices.append(ci)
+            if len(comma_indices) != 2:
+                self.give_error("SIMDMatrix type requires three parameters: SIMDMatrix[ElementType, VectorWidth, RowCount]")
+
+            elem_type, _ = self.parse_type_from_tokens(
+                inner_tokens[:comma_indices[0]], ctx, 0, allow_union=True
+            )
+            width_tokens = inner_tokens[comma_indices[0] + 1:comma_indices[1]]
+            if len(width_tokens) != 1 or width_tokens[0].type != TokenType.NUMBER:
+                self.give_error("SIMDMatrix vector width must be a positive integer literal")
+            try:
+                vector_width = int(width_tokens[0].value)
+            except (TypeError, ValueError):
+                self.give_error("SIMDMatrix vector width must be a positive integer literal")
+            if vector_width <= 0:
+                self.give_error("SIMDMatrix vector width must be positive")
+
+            row_tokens = inner_tokens[comma_indices[1] + 1:]
+            if len(row_tokens) != 1 or row_tokens[0].type != TokenType.NUMBER:
+                self.give_error("SIMDMatrix row count must be a positive integer literal")
+            try:
+                row_count = int(row_tokens[0].value)
+            except (TypeError, ValueError):
+                self.give_error("SIMDMatrix row count must be a positive integer literal")
+            if row_count <= 0:
+                self.give_error("SIMDMatrix row count must be positive")
+
+            # Validate element type
+            allowed = (
+                elem_type in ALL_INT_TYPES
+                or elem_type in FLOAT_TYPES
+                or elem_type == "Bool"
+            )
+            if not allowed:
+                self.give_error(
+                    f"SIMDMatrix element type must be an integer, float, or Bool, "
+                    f"got '{elem_type}'"
+                )
+            # Validate vector width is power of 2 and reasonable
+            if vector_width & (vector_width - 1) != 0:
+                self.give_error("SIMDMatrix vector width must be a power of 2")
+            if vector_width > 64:
+                self.give_error("SIMDMatrix vector width cannot exceed 64")
+
+            return f"SIMDMatrix[{elem_type},{vector_width},{row_count}]", end + 1
 
         if tok.type == TokenType.IDENT and tok.value == "Dict":
             if start + 1 >= len(tokens) or tokens[start + 1].type != TokenType.LBRACKET:
@@ -3213,6 +3296,10 @@ class Parser:
         elif name == "DictLiteralExpr" and not expr.keys:
             if getattr(expr, "type", None) in (None, "Dict[Unknown,Unknown]"):
                 expr.type = container_type
+        elif name == "ListLiteralExpr" and not expr.elements:
+            # Check if target is SIMDMatrix
+            if container_type.startswith("SIMDMatrix["):
+                expr.type = container_type
         return expr
 
     def _bind_call_arguments(self, qname, label, params, expr):
@@ -3433,6 +3520,11 @@ class Parser:
                     self.give_error(f"SIMD index must be an integer, got {index_type}")
                 elem_type, _ = simd_elem_and_size(obj_type)
                 return elem_type
+            if is_simdmatrix_type(obj_type):
+                if not self._is_integer_type(index_type):
+                    self.give_error(f"SIMDMatrix index must be an integer, got {index_type}")
+                elem_type, vector_width, _ = simdmatrix_elem_width_rows(obj_type)
+                return f"SIMD[{elem_type},{vector_width}]"
             self.give_error(f"'{obj_type}' is not indexable")
         if t == "SliceExpr":
             obj_type = self.detect_expr_type(expr.obj)
@@ -3725,7 +3817,7 @@ class Parser:
             if (
                 isinstance(obj_type, str)
                 and obj_type.startswith("List[")
-                and expr.method in ("append", "pop", "insert", "remove")
+                and expr.method in ("append", "pop", "insert", "remove", "reserve", "with_capacity")
             ):
                 if expr.star_args or expr.star_kwargs or expr.kwargs:
                     self.give_error(
@@ -3744,6 +3836,10 @@ class Parser:
                         f"SIMD has a fixed length and cannot be resized "
                         f"with '{expr.method}'"
                     )
+                if expr.method == "sum":
+                    # SIMD.sum() returns the horizontal sum of all lanes
+                    expr.ret_type = simd_leaf_type(obj_type)
+                    return expr.ret_type
                 self.give_error(
                     f"SIMD has no method '{expr.method}'. Use v[i] to access lanes"
                 )
@@ -4041,26 +4137,30 @@ class Parser:
 
         detected = self.detect_expr_type(expr)
 
+        is_literal = (
+            self._is_const_int_expr(expr) and var_type in self._INT_TYPES
+        ) or (
+            self._is_const_float_expr(expr) and var_type in self._FLOAT_TYPES
+        )
+
+        assign_ok = False
         if detected != var_type:
-            if self._check_assign(expr, detected, var_type,
-                                  f"Variable '{name}'"):
+            assign_ok = self._check_assign(expr, detected, var_type,
+                                  f"Variable '{name}'")
+
+        if detected != var_type and (var_type.startswith(("List[", "Dict[")) or var_type.startswith("SIMDMatrix[")):
+            self._coerce_empty_container(expr, var_type)
+            # Re-detect type after coercion
+            detected = self.detect_expr_type(expr)
+        
+        if detected != var_type and not assign_ok:
+            if is_literal:
+                self._set_expr_type(expr, var_type)
+                self._check_literal_range(expr,var_type)
+            elif self._try_adapt_literal(expr, detected, var_type):
                 pass
             else:
-                is_literal = (
-                    self._is_const_int_expr(expr) and var_type in self._INT_TYPES
-                ) or (
-                    self._is_const_float_expr(expr) and var_type in self._FLOAT_TYPES
-                )
-
-                if is_literal:
-                    self._set_expr_type(expr, var_type)
-                    self._check_literal_range(expr,var_type)
-                elif self._try_adapt_literal(expr, detected, var_type):
-                    pass
-                else:
-                    self.give_error(f"Variable '{name}' expects type {var_type}, got {detected}")
-        if detected != var_type and var_type.startswith(("List[", "Dict[")):
-            self._coerce_empty_container(expr, var_type)
+                self.give_error(f"Variable '{name}' expects type {var_type}, got {detected}")
         if isinstance(expr, RefExpr) and isinstance(expr.inner, VarExpr):
             self.aliases[name] = expr.inner.name
 
@@ -4099,6 +4199,33 @@ class Parser:
                         self.give_error(
                             f"Method '{method}' expects type {elem_type}, got {arg_type}"
                         )
+        elif method == "reserve":
+            if len(expr.args) != 1:
+                self.give_error(
+                    f"Method 'reserve' expects 1 argument, got {len(expr.args)}"
+                )
+            index_type = self.detect_expr_type(expr.args[0])
+            if not self._is_integer_type(index_type):
+                self.give_error(
+                    f"Method 'reserve' expects an integer, got {index_type}"
+                )
+            expr.func_name = "list.reserve"
+            expr.ret_type = list_type
+        elif method == "with_capacity":
+            if len(expr.args) != 1:
+                self.give_error(
+                    f"Method 'with_capacity' expects 1 argument, got {len(expr.args)}"
+                )
+            index_type = self.detect_expr_type(expr.args[0])
+            if not self._is_integer_type(index_type):
+                self.give_error(
+                    f"Method 'with_capacity' expects an integer, got {index_type}"
+                )
+            expr.func_name = "list.with_capacity"
+            expr.ret_type = list_type
+        elif method == "reserve" and obj_type.startswith("List[") and len(expr.args) == 1:
+            # Handle List[T].reserve(n) as instance method
+            pass  # Already handled below
         else:
             if len(expr.args) != 2:
                 self.give_error(
@@ -4159,6 +4286,12 @@ class Parser:
             self.give_error(
                 f"{what} expects type {target_type}, got {value_type}"
             )
+        # Allow scalar broadcast to SIMD type: Float32 -> SIMD[Float16,3], Int32 -> SIMD[Int8,4], etc.
+        if is_simd_type(target_type) and not is_simd_type(value_type):
+            elem_type, _ = simd_elem_and_size(target_type)
+            # Allow numeric types to broadcast to SIMD (with implicit cast to element type)
+            if elem_type in NUMERIC_TYPES and value_type in NUMERIC_TYPES:
+                return True
         # In kerneldef functions, allow implicit narrowing from larger
         # integer types to smaller ones (e.g., Int64 -> Int32) when
         # the value is not a literal that should be widened.
@@ -4190,12 +4323,15 @@ class Parser:
         return False
     def _is_kernel_type(self, t):
         """Whether a type is allowed in a kerneldef signature."""
-        if t in ALL_INT_TYPES or t in FLOAT_TYPES or t == "Bool":
+        if t in ALL_INT_TYPES or t in FLOAT_TYPES or t == "Bool" or t == "NoneType":
             return True
         if is_list_type(t):
             return self._is_kernel_type(t[5:-1])
         if is_simd_type(t):
             elem, _ = simd_elem_and_size(t)
+            return self._is_kernel_type(elem)
+        if is_simdmatrix_type(t):
+            elem, _, _ = simdmatrix_elem_width_rows(t)
             return self._is_kernel_type(elem)
         if is_union_type(t):
             return all(
@@ -4227,6 +4363,8 @@ class Parser:
             return True
         if is_simd_type(t):
             return is_valid_simd_type(t, allow_bool=True)
+        if is_simdmatrix_type(t):
+            return is_valid_simdmatrix_type(t)
         if isinstance(t, str) and t.startswith("List[") and t.endswith("]"):
             return self._is_valid_type(t[5:-1])
         if isinstance(t, str) and t.startswith("Dict[") and t.endswith("]"):

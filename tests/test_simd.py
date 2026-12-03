@@ -397,5 +397,112 @@ def main() -> Int32
         assert "matching types" in str(e) or "requires matching" in str(e)
 
 
+def test_simd_broadcast_declaration():
+    src = """
+def main() -> Int32
+    x: SIMD[Float16, 3] = 4.0
+    print(x)
+    y: SIMD[Int32, 4] = 7
+    print(y)
+    return 0
+"""
+    result = _run(src)
+    assert result.returncode == 0, result.stderr
+    assert "[4.000000, 4.000000, 4.000000]" in result.stdout
+    assert "[7, 7, 7, 7]" in result.stdout
+
+
+def test_simd_broadcast_assignment():
+    src = """
+def main() -> Int32
+    x: SIMD[Float32, 3] = [1.0, 2.0, 3.0]
+    print("initial:", x)
+    x = 5.0
+    print("after broadcast:", x)
+    y: SIMD[Int32, 4] = [1, 2, 3, 4]
+    print("int initial:", y)
+    y = 99
+    print("int broadcast:", y)
+    return 0
+"""
+    result = _run(src)
+    assert result.returncode == 0, result.stderr
+    assert "[1.000000, 2.000000, 3.000000]" in result.stdout
+    assert "[5.000000, 5.000000, 5.000000]" in result.stdout
+    assert "[1, 2, 3, 4]" in result.stdout or "[1.000000, 2.000000, 3.000000, 4.000000]" in result.stdout
+    assert "[99, 99, 99, 99]" in result.stdout
+
+
+def test_simd_sum():
+    src = """
+def main() -> Int32
+    v: SIMD[Float32, 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    s: Float32 = v.sum()
+    print(s)
+    v2: SIMD[Int32, 4] = [10, 20, 30, 40]
+    s2: Int32 = v2.sum()
+    print(s2)
+    return 0
+"""
+    result = _run(src)
+    assert result.returncode == 0, result.stderr
+    assert "36.000000" in result.stdout  # 1+2+3+4+5+6+7+8 = 36
+    assert "100" in result.stdout  # 10+20+30+40 = 100
+
+
+def test_simd_list_reserve_and_with_capacity():
+    src = """
+def main() -> Int32
+    xs: List[SIMD[Int32, 4]] = []
+    xs.reserve(8)
+    xs.append([1, 2, 3, 4])
+    ys: List[SIMD[Int32, 4]] = xs.with_capacity(8)
+    ys.append([5, 6, 7, 8])
+    print(len(xs))
+    print(xs[0])
+    print(len(ys))
+    print(ys[0])
+    return 0
+"""
+    result = _run(src)
+    assert result.returncode == 0, result.stderr
+    assert "1\n[1, 2, 3, 4]\n1\n[5, 6, 7, 8]" in result.stdout
+
+
+def test_simdmatrix_row_access():
+    src = """
+def main() -> Int32
+    m: SIMDMatrix[Float32, 4, 2] = []
+    m[0] = [1.0, 2.0, 3.0, 4.0]
+    m[1] = [5.0, 6.0, 7.0, 8.0]
+    print(m[0])
+    print(m[1])
+    m[0][1] = 9.0
+    print(m[0])
+    return 0
+"""
+    result = _run(src)
+    assert result.returncode == 0, result.stderr
+    assert "[1.000000, 2.000000, 3.000000, 4.000000]" in result.stdout
+    assert "[5.000000, 6.000000, 7.000000, 8.000000]" in result.stdout
+    assert "[1.000000, 9.000000, 3.000000, 4.000000]" in result.stdout
+
+
+def test_simdmatrix_broadcast_row():
+    src = """
+def main() -> Int32
+    m: SIMDMatrix[Int32, 4, 2] = []
+    m[0] = 7
+    m[1] = [1, 2, 3, 4]
+    print(m[0])
+    print(m[1])
+    return 0
+"""
+    result = _run(src)
+    assert result.returncode == 0, result.stderr
+    assert "[7, 7, 7, 7]" in result.stdout
+    assert "[1, 2, 3, 4]" in result.stdout
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

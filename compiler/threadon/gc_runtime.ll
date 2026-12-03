@@ -32,7 +32,7 @@ define dso_local nonnull ptr @__threadon_gc_alloc(i64 noundef %0, i64 noundef %1
   br i1 %3, label %16, label %4
 
 4:                                                ; preds = %2
-  %5 = tail call ptr @getenv(ptr noundef nonnull @__gc_str_1) #15
+  %5 = tail call ptr @getenv(ptr noundef nonnull @__gc_str_1) #16
   %6 = icmp eq ptr %5, null
   br i1 %6, label %15, label %7
 
@@ -56,16 +56,16 @@ define dso_local nonnull ptr @__threadon_gc_alloc(i64 noundef %0, i64 noundef %1
   br label %16
 
 16:                                               ; preds = %2, %15
-  %17 = add i64 %0, 55
-  %18 = and i64 %17, -8
-  %19 = icmp ult i64 %17, 48
-  %20 = select i1 %19, i64 48, i64 %18
-  %21 = tail call noalias ptr @malloc(i64 noundef %20) #16
+  %17 = add i64 %0, 127
+  %18 = and i64 %17, -64
+  %19 = icmp ult i64 %17, 64
+  %20 = select i1 %19, i64 64, i64 %18
+  %21 = tail call noalias align 64 ptr @aligned_alloc(i64 noundef 64, i64 noundef %20) #17
   %22 = icmp eq ptr %21, null
   br i1 %22, label %23, label %24
 
 23:                                               ; preds = %16
-  tail call void @abort() #17
+  tail call void @abort() #18
   unreachable
 
 24:                                               ; preds = %16
@@ -74,17 +74,17 @@ define dso_local nonnull ptr @__threadon_gc_alloc(i64 noundef %0, i64 noundef %1
   br i1 %26, label %31, label %27
 
 27:                                               ; preds = %24, %27
-  %28 = tail call i32 @sched_yield() #15
+  %28 = tail call i32 @sched_yield() #16
   %29 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %30 = icmp eq i8 %29, 0
   br i1 %30, label %31, label %27, !llvm.loop !5
 
 31:                                               ; preds = %27, %24
-  store i64 6073194554910330702, ptr %21, align 8, !tbaa !7
+  store i64 6073194554910330702, ptr %21, align 64, !tbaa !7
   %32 = getelementptr inbounds i8, ptr %21, i64 8
   store i64 %20, ptr %32, align 8, !tbaa !12
   %33 = getelementptr inbounds i8, ptr %21, i64 32
-  store i64 1, ptr %33, align 8, !tbaa !13
+  store i64 1, ptr %33, align 32, !tbaa !13
   %34 = getelementptr inbounds i8, ptr %21, i64 40
   store i64 0, ptr %34, align 8, !tbaa !14
   %35 = load atomic i64, ptr @gc_collecting seq_cst, align 8
@@ -98,7 +98,7 @@ define dso_local nonnull ptr @__threadon_gc_alloc(i64 noundef %0, i64 noundef %1
 39:                                               ; preds = %31, %37
   %40 = phi i64 [ %38, %37 ], [ 0, %31 ]
   %41 = getelementptr inbounds i8, ptr %21, i64 16
-  store i64 %40, ptr %41, align 8, !tbaa !15
+  store i64 %40, ptr %41, align 16, !tbaa !15
   %42 = load i64, ptr @gc_head, align 8, !tbaa !16
   %43 = getelementptr inbounds i8, ptr %21, i64 24
   store i64 %42, ptr %43, align 8, !tbaa !17
@@ -124,16 +124,16 @@ define dso_local nonnull ptr @__threadon_gc_alloc(i64 noundef %0, i64 noundef %1
 
 53:                                               ; preds = %52, %48
   store atomic volatile i8 0, ptr @gc_lock release, align 1
-  tail call fastcc void @gc_capture_stack() #18
-  %54 = getelementptr inbounds i8, ptr %21, i64 48
+  tail call fastcc void @gc_capture_stack() #19
+  %54 = getelementptr inbounds i8, ptr %21, i64 64
   ret ptr %54
 }
 
 ; Function Attrs: mustprogress nocallback nofree nosync nounwind willreturn memory(argmem: readwrite)
 declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) #1
 
-; Function Attrs: nounwind
-declare noalias ptr @malloc(i64 noundef) local_unnamed_addr #2
+; Function Attrs: mustprogress nofree nounwind willreturn allockind("alloc,uninitialized,aligned") allocsize(1) memory(inaccessiblemem: readwrite)
+declare noalias noundef ptr @aligned_alloc(i64 allocalign noundef, i64 noundef) local_unnamed_addr #2
 
 ; Function Attrs: cold noreturn nounwind
 declare void @abort() local_unnamed_addr #3
@@ -157,7 +157,7 @@ define internal fastcc void @gc_capture_stack() unnamed_addr #0 {
   br i1 %12, label %17, label %13
 
 13:                                               ; preds = %7, %13
-  %14 = tail call i32 @sched_yield() #15
+  %14 = tail call i32 @sched_yield() #16
   %15 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %16 = icmp eq i8 %15, 0
   br i1 %16, label %17, label %13, !llvm.loop !5
@@ -181,14 +181,14 @@ define internal fastcc void @gc_capture_stack() unnamed_addr #0 {
   br i1 %27, label %28, label %35
 
 28:                                               ; preds = %22
-  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %2) #19
-  %29 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %2) #15
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %2) #20
+  %29 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %2) #16
   %30 = load i64, ptr %2, align 8, !tbaa !21
   %31 = mul i64 %30, -1000000000
   %32 = getelementptr inbounds i8, ptr %2, i64 8
   %33 = load i64, ptr %32, align 8, !tbaa !23
   %34 = sub i64 %31, %33
-  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %2) #19
+  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %2) #20
   br label %35
 
 35:                                               ; preds = %22, %28
@@ -226,12 +226,12 @@ define internal fastcc void @gc_capture_stack() unnamed_addr #0 {
 
 60:                                               ; preds = %47
   %61 = icmp ugt i64 %53, %45
-  %62 = icmp ult i64 %52, 48
+  %62 = icmp ult i64 %52, 64
   %63 = or i1 %62, %61
   br i1 %63, label %79, label %64
 
 64:                                               ; preds = %60
-  %65 = add i64 %53, -48
+  %65 = add i64 %53, -64
   %66 = inttoptr i64 %65 to ptr
   %67 = load i64, ptr %66, align 8, !tbaa !7
   %68 = icmp eq i64 %67, 6073194554910330702
@@ -240,7 +240,7 @@ define internal fastcc void @gc_capture_stack() unnamed_addr #0 {
 69:                                               ; preds = %64
   %70 = getelementptr inbounds i8, ptr %66, i64 8
   %71 = load i64, ptr %70, align 8, !tbaa !12
-  %72 = icmp ult i64 %71, 48
+  %72 = icmp ult i64 %71, 64
   %73 = add i64 %71, %65
   %74 = icmp ult i64 %73, %53
   %75 = or i1 %72, %74
@@ -270,13 +270,13 @@ define internal fastcc void @gc_capture_stack() unnamed_addr #0 {
   br i1 %88, label %89, label %107
 
 89:                                               ; preds = %85
-  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %1) #19
-  %90 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %1) #15
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %1) #20
+  %90 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %1) #16
   %91 = load i64, ptr %1, align 8, !tbaa !21
   %92 = mul i64 %91, 1000000000
   %93 = getelementptr inbounds i8, ptr %1, i64 8
   %94 = load i64, ptr %93, align 8, !tbaa !23
-  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %1) #19
+  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %1) #20
   %95 = add i64 %94, %36
   %96 = add i64 %95, %92
   %97 = atomicrmw add ptr @gc_sum_snapshot_ns, i64 %96 monotonic, align 8
@@ -329,12 +329,12 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 21:                                               ; preds = %7
   %22 = load i64, ptr @gc_max, align 8
   %23 = icmp ugt i64 %13, %22
-  %24 = icmp ult i64 %12, 48
+  %24 = icmp ult i64 %12, 64
   %25 = or i1 %24, %23
   br i1 %25, label %158, label %26
 
 26:                                               ; preds = %21
-  %27 = add i64 %13, -48
+  %27 = add i64 %13, -64
   %28 = inttoptr i64 %27 to ptr
   %29 = load i64, ptr %28, align 8, !tbaa !7
   %30 = icmp eq i64 %29, 6073194554910330702
@@ -343,14 +343,14 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 31:                                               ; preds = %26
   %32 = getelementptr inbounds i8, ptr %28, i64 8
   %33 = load i64, ptr %32, align 8, !tbaa !12
-  %34 = icmp ult i64 %33, 48
+  %34 = icmp ult i64 %33, 64
   %35 = add i64 %33, %27
   %36 = icmp ult i64 %35, %13
   %37 = or i1 %34, %36
   br i1 %37, label %158, label %38
 
 38:                                               ; preds = %31
-  %39 = tail call noalias ptr @malloc(i64 noundef 2048) #16
+  %39 = tail call noalias ptr @malloc(i64 noundef 2048) #21
   %40 = icmp eq ptr %39, null
   br i1 %40, label %158, label %41
 
@@ -369,7 +369,7 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 
 50:                                               ; preds = %47
   %51 = load i64, ptr %32, align 8, !tbaa !12
-  %52 = icmp ult i64 %51, 48
+  %52 = icmp ult i64 %51, 64
   %53 = add i64 %51, %27
   %54 = icmp ult i64 %53, %13
   %55 = or i1 %52, %54
@@ -399,12 +399,12 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 72:                                               ; preds = %57
   %73 = load i64, ptr @gc_max, align 8, !tbaa !16
   %74 = icmp ugt i64 %64, %73
-  %75 = icmp ult i64 %63, 48
+  %75 = icmp ult i64 %63, 64
   %76 = or i1 %75, %74
   br i1 %76, label %151, label %77
 
 77:                                               ; preds = %72
-  %78 = add i64 %64, -48
+  %78 = add i64 %64, -64
   %79 = inttoptr i64 %78 to ptr
   %80 = load i64, ptr %79, align 8, !tbaa !7
   %81 = icmp eq i64 %80, 6073194554910330702
@@ -413,7 +413,7 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 82:                                               ; preds = %77
   %83 = getelementptr inbounds i8, ptr %79, i64 8
   %84 = load i64, ptr %83, align 8, !tbaa !12
-  %85 = icmp ult i64 %84, 48
+  %85 = icmp ult i64 %84, 64
   %86 = add i64 %84, %78
   %87 = icmp ult i64 %86, %64
   %88 = or i1 %85, %87
@@ -455,12 +455,12 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 115:                                              ; preds = %99
   %116 = load i64, ptr @gc_max, align 8, !tbaa !16
   %117 = icmp ugt i64 %107, %116
-  %118 = icmp ult i64 %106, 48
+  %118 = icmp ult i64 %106, 64
   %119 = or i1 %118, %117
   br i1 %119, label %145, label %120
 
 120:                                              ; preds = %115
-  %121 = add i64 %107, -48
+  %121 = add i64 %107, -64
   %122 = inttoptr i64 %121 to ptr
   %123 = load i64, ptr %122, align 8, !tbaa !7
   %124 = icmp eq i64 %123, 6073194554910330702
@@ -469,7 +469,7 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 125:                                              ; preds = %120
   %126 = getelementptr inbounds i8, ptr %122, i64 8
   %127 = load i64, ptr %126, align 8, !tbaa !12
-  %128 = icmp ult i64 %127, 48
+  %128 = icmp ult i64 %127, 64
   %129 = add i64 %127, %121
   %130 = icmp ult i64 %129, %107
   %131 = or i1 %128, %130
@@ -481,7 +481,7 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 
 134:                                              ; preds = %132
   %135 = shl i64 %103, 4
-  %136 = tail call ptr @realloc(ptr noundef %102, i64 noundef %135) #20
+  %136 = tail call ptr @realloc(ptr noundef %102, i64 noundef %135) #17
   %137 = icmp eq ptr %136, null
   br i1 %137, label %145, label %138
 
@@ -514,7 +514,7 @@ define dso_local void @__threadon_gc_barrier(i64 noundef %0, i64 noundef %1) loc
 
 156:                                              ; preds = %151, %50, %47, %41
   %157 = phi ptr [ %39, %41 ], [ %39, %50 ], [ %39, %47 ], [ %154, %151 ]
-  tail call void @free(ptr noundef %157) #16
+  tail call void @free(ptr noundef %157) #21
   br label %158
 
 158:                                              ; preds = %31, %26, %21, %7, %156, %38
@@ -533,7 +533,7 @@ define dso_local void @__threadon_gc_add_root(ptr noundef %0, i64 noundef %1) lo
   br i1 %4, label %9, label %5
 
 5:                                                ; preds = %2, %5
-  %6 = tail call i32 @sched_yield() #15
+  %6 = tail call i32 @sched_yield() #16
   %7 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %8 = icmp eq i8 %7, 0
   br i1 %8, label %9, label %5, !llvm.loop !5
@@ -566,7 +566,7 @@ define dso_local void @__threadon_gc_thread_enter(ptr noundef %0) local_unnamed_
   br i1 %3, label %8, label %4
 
 4:                                                ; preds = %1, %4
-  %5 = tail call i32 @sched_yield() #15
+  %5 = tail call i32 @sched_yield() #16
   %6 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %7 = icmp eq i8 %6, 0
   br i1 %7, label %8, label %4, !llvm.loop !5
@@ -581,7 +581,7 @@ define dso_local void @__threadon_gc_thread_enter(ptr noundef %0) local_unnamed_
 12:                                               ; preds = %8
   %13 = tail call align 8 ptr @llvm.threadlocal.address.p0(ptr align 8 @gc_my_id)
   store i64 %10, ptr %13, align 8, !tbaa !16
-  %14 = tail call i64 @pthread_self() #21
+  %14 = tail call i64 @pthread_self() #22
   %15 = getelementptr inbounds [128 x %struct.GCThread], ptr @gc_threads, i64 0, i64 %9
   store i64 %14, ptr %15, align 16, !tbaa !30
   %16 = ptrtoint ptr %0 to i64
@@ -632,7 +632,7 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %7, label %20, label %8
 
 8:                                                ; preds = %0
-  %9 = tail call ptr @getenv(ptr noundef nonnull @__gc_str_1) #15
+  %9 = tail call ptr @getenv(ptr noundef nonnull @__gc_str_1) #16
   %10 = icmp eq ptr %9, null
   br i1 %10, label %19, label %11
 
@@ -660,14 +660,14 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %21, label %22, label %29
 
 22:                                               ; preds = %20
-  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %6) #19
-  %23 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %6) #15
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %6) #20
+  %23 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %6) #16
   %24 = load i64, ptr %6, align 8, !tbaa !21
   %25 = mul i64 %24, -1000000000
   %26 = getelementptr inbounds i8, ptr %6, i64 8
   %27 = load i64, ptr %26, align 8, !tbaa !23
   %28 = sub i64 %25, %27
-  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %6) #19
+  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %6) #20
   br label %29
 
 29:                                               ; preds = %20, %22
@@ -678,7 +678,7 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %33, label %38, label %34
 
 34:                                               ; preds = %29, %34
-  %35 = call i32 @sched_yield() #15
+  %35 = call i32 @sched_yield() #16
   %36 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %37 = icmp eq i8 %36, 0
   br i1 %37, label %38, label %34, !llvm.loop !5
@@ -692,26 +692,26 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %41, label %42, label %49
 
 42:                                               ; preds = %38
-  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %5) #19
-  %43 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %5) #15
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %5) #20
+  %43 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %5) #16
   %44 = load i64, ptr %5, align 8, !tbaa !21
   %45 = mul i64 %44, -1000000000
   %46 = getelementptr inbounds i8, ptr %5, i64 8
   %47 = load i64, ptr %46, align 8, !tbaa !23
   %48 = sub i64 %45, %47
-  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %5) #19
+  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %5) #20
   br label %49
 
 49:                                               ; preds = %38, %42
   %50 = phi i64 [ %48, %42 ], [ 0, %38 ]
-  call fastcc void @gc_capture_stack() #18
-  call fastcc void @gc_mark_roots() #18
+  call fastcc void @gc_capture_stack() #19
+  call fastcc void @gc_mark_roots() #19
   %51 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %52 = icmp eq i8 %51, 0
   br i1 %52, label %57, label %53
 
 53:                                               ; preds = %49, %53
-  %54 = call i32 @sched_yield() #15
+  %54 = call i32 @sched_yield() #16
   %55 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %56 = icmp eq i8 %55, 0
   br i1 %56, label %57, label %53, !llvm.loop !5
@@ -719,19 +719,19 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
 57:                                               ; preds = %53, %49
   %58 = atomicrmw add ptr @gc_snap_gen, i64 1 seq_cst, align 8
   store atomic volatile i8 0, ptr @gc_lock release, align 1
-  call fastcc void @gc_capture_stack() #18
-  call fastcc void @gc_mark_roots() #18
+  call fastcc void @gc_capture_stack() #19
+  call fastcc void @gc_mark_roots() #19
   %59 = load i1, ptr @gc_stats, align 4
   br i1 %59, label %60, label %85
 
 60:                                               ; preds = %57
-  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %4) #19
-  %61 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %4) #15
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %4) #20
+  %61 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %4) #16
   %62 = load i64, ptr %4, align 8, !tbaa !21
   %63 = mul i64 %62, 1000000000
   %64 = getelementptr inbounds i8, ptr %4, i64 8
   %65 = load i64, ptr %64, align 8, !tbaa !23
-  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %4) #19
+  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %4) #20
   %66 = add i64 %65, %50
   %67 = add i64 %66, %63
   %68 = load atomic i64, ptr @gc_max_mark_ns monotonic, align 8
@@ -753,14 +753,14 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %77, label %78, label %85
 
 78:                                               ; preds = %76
-  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %3) #19
-  %79 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %3) #15
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %3) #20
+  %79 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %3) #16
   %80 = load i64, ptr %3, align 8, !tbaa !21
   %81 = mul i64 %80, -1000000000
   %82 = getelementptr inbounds i8, ptr %3, i64 8
   %83 = load i64, ptr %82, align 8, !tbaa !23
   %84 = sub i64 %81, %83
-  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %3) #19
+  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %3) #20
   br label %85
 
 85:                                               ; preds = %57, %76, %78
@@ -770,7 +770,7 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %88, label %93, label %89
 
 89:                                               ; preds = %85, %89
-  %90 = call i32 @sched_yield() #15
+  %90 = call i32 @sched_yield() #16
   %91 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %92 = icmp eq i8 %91, 0
   br i1 %92, label %93, label %89, !llvm.loop !5
@@ -794,7 +794,7 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
 
 106:                                              ; preds = %97
   store i64 %102, ptr %98, align 8, !tbaa !16
-  call void @free(ptr noundef nonnull %100) #16
+  call void @free(ptr noundef nonnull %100) #21
   br label %107
 
 107:                                              ; preds = %106, %97
@@ -808,13 +808,13 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %111, label %112, label %137
 
 112:                                              ; preds = %110
-  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %2) #19
-  %113 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %2) #15
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %2) #20
+  %113 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %2) #16
   %114 = load i64, ptr %2, align 8, !tbaa !21
   %115 = mul i64 %114, 1000000000
   %116 = getelementptr inbounds i8, ptr %2, i64 8
   %117 = load i64, ptr %116, align 8, !tbaa !23
-  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %2) #19
+  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %2) #20
   %118 = add i64 %117, %86
   %119 = add i64 %118, %115
   %120 = load atomic i64, ptr @gc_max_sweep_ns monotonic, align 8
@@ -832,13 +832,13 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %126, label %128, label %121, !llvm.loop !26
 
 128:                                              ; preds = %121, %124
-  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %1) #19
-  %129 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %1) #15
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %1) #20
+  %129 = call i32 @clock_gettime(i32 noundef 1, ptr noundef nonnull %1) #16
   %130 = load i64, ptr %1, align 8, !tbaa !21
   %131 = mul i64 %130, 1000000000
   %132 = getelementptr inbounds i8, ptr %1, i64 8
   %133 = load i64, ptr %132, align 8, !tbaa !23
-  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %1) #19
+  call void @llvm.lifetime.end.p0(i64 16, ptr nonnull %1) #20
   %134 = add i64 %133, %30
   %135 = add i64 %134, %131
   %136 = atomicrmw add ptr @gc_sum_collector_ns, i64 %135 monotonic, align 8
@@ -850,7 +850,7 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
   br i1 %139, label %144, label %140
 
 140:                                              ; preds = %137, %140
-  %141 = call i32 @sched_yield() #15
+  %141 = call i32 @sched_yield() #16
   %142 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %143 = icmp eq i8 %142, 0
   br i1 %143, label %144, label %140, !llvm.loop !5
@@ -863,7 +863,7 @@ define dso_local void @__threadon_gc_collect() local_unnamed_addr #0 {
 
 ; Function Attrs: nounwind uwtable
 define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
-  %1 = tail call noalias ptr @malloc(i64 noundef 2048) #16
+  %1 = tail call noalias ptr @malloc(i64 noundef 2048) #21
   %2 = icmp eq ptr %1, null
   br i1 %2, label %283, label %3
 
@@ -933,12 +933,12 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 
 53:                                               ; preds = %37
   %54 = icmp ugt i64 %46, %26
-  %55 = icmp ult i64 %45, 48
+  %55 = icmp ult i64 %45, 64
   %56 = or i1 %55, %54
   br i1 %56, label %82, label %57
 
 57:                                               ; preds = %53
-  %58 = add i64 %46, -48
+  %58 = add i64 %46, -64
   %59 = inttoptr i64 %58 to ptr
   %60 = load i64, ptr %59, align 8, !tbaa !7
   %61 = icmp eq i64 %60, 6073194554910330702
@@ -947,7 +947,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 62:                                               ; preds = %57
   %63 = getelementptr inbounds i8, ptr %59, i64 8
   %64 = load i64, ptr %63, align 8, !tbaa !12
-  %65 = icmp ult i64 %64, 48
+  %65 = icmp ult i64 %64, 64
   %66 = add i64 %64, %58
   %67 = icmp ult i64 %66, %46
   %68 = or i1 %65, %67
@@ -959,7 +959,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 
 71:                                               ; preds = %69
   %72 = shl i64 %41, 4
-  %73 = tail call ptr @realloc(ptr noundef %40, i64 noundef %72) #20
+  %73 = tail call ptr @realloc(ptr noundef %40, i64 noundef %72) #17
   %74 = icmp eq ptr %73, null
   br i1 %74, label %82, label %75
 
@@ -1008,7 +1008,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
   br i1 %105, label %110, label %106
 
 106:                                              ; preds = %103, %106
-  %107 = tail call i32 @sched_yield() #15
+  %107 = tail call i32 @sched_yield() #16
   %108 = atomicrmw volatile xchg ptr @gc_lock, i8 1 acquire, align 1
   %109 = icmp eq i8 %108, 0
   br i1 %109, label %110, label %106, !llvm.loop !5
@@ -1052,12 +1052,12 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 137:                                              ; preds = %122
   %138 = load i64, ptr @gc_max, align 8, !tbaa !16
   %139 = icmp ugt i64 %129, %138
-  %140 = icmp ult i64 %128, 48
+  %140 = icmp ult i64 %128, 64
   %141 = or i1 %140, %139
   br i1 %141, label %167, label %142
 
 142:                                              ; preds = %137
-  %143 = add i64 %129, -48
+  %143 = add i64 %129, -64
   %144 = inttoptr i64 %143 to ptr
   %145 = load i64, ptr %144, align 8, !tbaa !7
   %146 = icmp eq i64 %145, 6073194554910330702
@@ -1066,7 +1066,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 147:                                              ; preds = %142
   %148 = getelementptr inbounds i8, ptr %144, i64 8
   %149 = load i64, ptr %148, align 8, !tbaa !12
-  %150 = icmp ult i64 %149, 48
+  %150 = icmp ult i64 %149, 64
   %151 = add i64 %149, %143
   %152 = icmp ult i64 %151, %129
   %153 = or i1 %150, %152
@@ -1078,7 +1078,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 
 156:                                              ; preds = %154
   %157 = shl i64 %125, 4
-  %158 = tail call ptr @realloc(ptr noundef %124, i64 noundef %157) #20
+  %158 = tail call ptr @realloc(ptr noundef %124, i64 noundef %157) #17
   %159 = icmp eq ptr %158, null
   br i1 %159, label %167, label %160
 
@@ -1133,12 +1133,12 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 197:                                              ; preds = %182
   %198 = load i64, ptr @gc_max, align 8, !tbaa !16
   %199 = icmp ugt i64 %189, %198
-  %200 = icmp ult i64 %188, 48
+  %200 = icmp ult i64 %188, 64
   %201 = or i1 %200, %199
   br i1 %201, label %276, label %202
 
 202:                                              ; preds = %197
-  %203 = add i64 %189, -48
+  %203 = add i64 %189, -64
   %204 = inttoptr i64 %203 to ptr
   %205 = load i64, ptr %204, align 8, !tbaa !7
   %206 = icmp eq i64 %205, 6073194554910330702
@@ -1147,7 +1147,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 207:                                              ; preds = %202
   %208 = getelementptr inbounds i8, ptr %204, i64 8
   %209 = load i64, ptr %208, align 8, !tbaa !12
-  %210 = icmp ult i64 %209, 48
+  %210 = icmp ult i64 %209, 64
   %211 = add i64 %209, %203
   %212 = icmp ult i64 %211, %189
   %213 = or i1 %210, %212
@@ -1189,12 +1189,12 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 240:                                              ; preds = %224
   %241 = load i64, ptr @gc_max, align 8, !tbaa !16
   %242 = icmp ugt i64 %232, %241
-  %243 = icmp ult i64 %231, 48
+  %243 = icmp ult i64 %231, 64
   %244 = or i1 %243, %242
   br i1 %244, label %270, label %245
 
 245:                                              ; preds = %240
-  %246 = add i64 %232, -48
+  %246 = add i64 %232, -64
   %247 = inttoptr i64 %246 to ptr
   %248 = load i64, ptr %247, align 8, !tbaa !7
   %249 = icmp eq i64 %248, 6073194554910330702
@@ -1203,7 +1203,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 250:                                              ; preds = %245
   %251 = getelementptr inbounds i8, ptr %247, i64 8
   %252 = load i64, ptr %251, align 8, !tbaa !12
-  %253 = icmp ult i64 %252, 48
+  %253 = icmp ult i64 %252, 64
   %254 = add i64 %252, %246
   %255 = icmp ult i64 %254, %232
   %256 = or i1 %253, %255
@@ -1215,7 +1215,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 
 259:                                              ; preds = %257
   %260 = shl i64 %228, 4
-  %261 = tail call ptr @realloc(ptr noundef %227, i64 noundef %260) #20
+  %261 = tail call ptr @realloc(ptr noundef %227, i64 noundef %260) #17
   %262 = icmp eq ptr %261, null
   br i1 %262, label %270, label %263
 
@@ -1248,7 +1248,7 @@ define internal fastcc void @gc_mark_roots() unnamed_addr #0 {
 
 281:                                              ; preds = %276, %88
   %282 = phi ptr [ %91, %88 ], [ %279, %276 ]
-  tail call void @free(ptr noundef %282) #16
+  tail call void @free(ptr noundef %282) #21
   br label %283
 
 283:                                              ; preds = %0, %281
@@ -1269,18 +1269,18 @@ define dso_local range(i64 0, 2) i64 @__threadon_gc_is_unique(ptr noundef %0) lo
 7:                                                ; preds = %3
   %8 = load i64, ptr @gc_max, align 8, !tbaa !16
   %9 = icmp ult i64 %8, %4
-  %10 = icmp ult ptr %0, inttoptr (i64 48 to ptr)
+  %10 = icmp ult ptr %0, inttoptr (i64 64 to ptr)
   %11 = or i1 %10, %9
   br i1 %11, label %21, label %12
 
 12:                                               ; preds = %7
-  %13 = getelementptr inbounds i8, ptr %0, i64 -48
+  %13 = getelementptr inbounds i8, ptr %0, i64 -64
   %14 = load i64, ptr %13, align 8, !tbaa !7
   %15 = icmp eq i64 %14, 6073194554910330702
   br i1 %15, label %16, label %21
 
 16:                                               ; preds = %12
-  %17 = getelementptr inbounds i8, ptr %0, i64 -16
+  %17 = getelementptr inbounds i8, ptr %0, i64 -32
   %18 = load atomic i64, ptr %17 seq_cst, align 8
   %19 = icmp ult i64 %18, 2
   %20 = zext i1 %19 to i64
@@ -1305,18 +1305,18 @@ define dso_local void @__threadon_gc_retain(ptr noundef %0) local_unnamed_addr #
 7:                                                ; preds = %3
   %8 = load i64, ptr @gc_max, align 8, !tbaa !16
   %9 = icmp ult i64 %8, %4
-  %10 = icmp ult ptr %0, inttoptr (i64 48 to ptr)
+  %10 = icmp ult ptr %0, inttoptr (i64 64 to ptr)
   %11 = or i1 %10, %9
   br i1 %11, label %19, label %12
 
 12:                                               ; preds = %7
-  %13 = getelementptr inbounds i8, ptr %0, i64 -48
+  %13 = getelementptr inbounds i8, ptr %0, i64 -64
   %14 = load i64, ptr %13, align 8, !tbaa !7
   %15 = icmp eq i64 %14, 6073194554910330702
   br i1 %15, label %16, label %19
 
 16:                                               ; preds = %12
-  %17 = getelementptr inbounds i8, ptr %0, i64 -16
+  %17 = getelementptr inbounds i8, ptr %0, i64 -32
   %18 = atomicrmw add ptr %17, i64 1 seq_cst, align 8
   br label %19
 
@@ -1338,18 +1338,18 @@ define dso_local void @__threadon_gc_release(ptr noundef %0) local_unnamed_addr 
 7:                                                ; preds = %3
   %8 = load i64, ptr @gc_max, align 8, !tbaa !16
   %9 = icmp ult i64 %8, %4
-  %10 = icmp ult ptr %0, inttoptr (i64 48 to ptr)
+  %10 = icmp ult ptr %0, inttoptr (i64 64 to ptr)
   %11 = or i1 %10, %9
   br i1 %11, label %21, label %12
 
 12:                                               ; preds = %7
-  %13 = getelementptr inbounds i8, ptr %0, i64 -48
+  %13 = getelementptr inbounds i8, ptr %0, i64 -64
   %14 = load i64, ptr %13, align 8, !tbaa !7
   %15 = icmp eq i64 %14, 6073194554910330702
   br i1 %15, label %16, label %21
 
 16:                                               ; preds = %12
-  %17 = getelementptr inbounds i8, ptr %0, i64 -16
+  %17 = getelementptr inbounds i8, ptr %0, i64 -32
   %18 = atomicrmw sub ptr %17, i64 1 seq_cst, align 8
   %19 = icmp eq i64 %18, 0
   br i1 %19, label %20, label %21
@@ -1395,7 +1395,7 @@ define dso_local void @__threadon_gc_shutdown() local_unnamed_addr #8 {
   %23 = load i64, ptr @gc_sum_collector_ns, align 8, !tbaa !16
   %24 = uitofp i64 %23 to double
   %25 = fdiv double %24, 1.000000e+06
-  %26 = tail call i32 (ptr, ...) @printf(ptr noundef nonnull dereferenceable(1) @__gc_str, i64 noundef %3, i64 noundef %4, double noundef %7, double noundef %16, double noundef %19, double noundef %22, double noundef %25) #18
+  %26 = tail call i32 (ptr, ...) @printf(ptr noundef nonnull dereferenceable(1) @__gc_str, i64 noundef %3, i64 noundef %4, double noundef %7, double noundef %16, double noundef %19, double noundef %22, double noundef %25) #19
   br label %27
 
 27:                                               ; preds = %15, %0
@@ -1409,29 +1409,32 @@ declare noundef i32 @printf(ptr nocapture noundef readonly, ...) local_unnamed_a
 declare noundef ptr @getenv(ptr nocapture noundef) local_unnamed_addr #10
 
 ; Function Attrs: nounwind
-declare i32 @sched_yield() local_unnamed_addr #2
+declare i32 @sched_yield() local_unnamed_addr #11
 
 ; Function Attrs: mustprogress nocallback nofree nosync nounwind willreturn memory(none)
-declare ptr @llvm.frameaddress.p0(i32 immarg) #11
+declare ptr @llvm.frameaddress.p0(i32 immarg) #12
 
 ; Function Attrs: nounwind
-declare void @free(ptr noundef) local_unnamed_addr #2
+declare noalias ptr @malloc(i64 noundef) local_unnamed_addr #11
+
+; Function Attrs: nounwind
+declare void @free(ptr noundef) local_unnamed_addr #11
 
 ; Function Attrs: mustprogress nounwind willreturn allockind("realloc") allocsize(1) memory(argmem: readwrite, inaccessiblemem: readwrite)
-declare noalias noundef ptr @realloc(ptr allocptr nocapture noundef, i64 noundef) local_unnamed_addr #12
+declare noalias noundef ptr @realloc(ptr allocptr nocapture noundef, i64 noundef) local_unnamed_addr #13
 
 ; Function Attrs: nounwind
-declare i32 @clock_gettime(i32 noundef, ptr noundef) local_unnamed_addr #2
+declare i32 @clock_gettime(i32 noundef, ptr noundef) local_unnamed_addr #11
 
 ; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
-declare i64 @llvm.umin.i64(i64, i64) #13
+declare i64 @llvm.umin.i64(i64, i64) #14
 
 ; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: write)
-declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) #14
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) #15
 
 attributes #0 = { nounwind uwtable "min-legal-vector-width"="0" "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
 attributes #1 = { mustprogress nocallback nofree nosync nounwind willreturn memory(argmem: readwrite) }
-attributes #2 = { nounwind "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #2 = { mustprogress nofree nounwind willreturn allockind("alloc,uninitialized,aligned") allocsize(1) memory(inaccessiblemem: readwrite) "alloc-family"="malloc" "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
 attributes #3 = { cold noreturn nounwind "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
 attributes #4 = { mustprogress nocallback nofree nosync nounwind speculatable willreturn memory(none) }
 attributes #5 = { mustprogress nofree nosync nounwind willreturn memory(none) "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
@@ -1440,17 +1443,18 @@ attributes #7 = { mustprogress nofree norecurse nounwind willreturn memory(read,
 attributes #8 = { nofree nounwind uwtable "min-legal-vector-width"="0" "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
 attributes #9 = { nofree nounwind "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
 attributes #10 = { nofree nounwind memory(read) "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
-attributes #11 = { mustprogress nocallback nofree nosync nounwind willreturn memory(none) }
-attributes #12 = { mustprogress nounwind willreturn allockind("realloc") allocsize(1) memory(argmem: readwrite, inaccessiblemem: readwrite) "alloc-family"="malloc" "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
-attributes #13 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
-attributes #14 = { nocallback nofree nounwind willreturn memory(argmem: write) }
-attributes #15 = { nounwind "no-builtin-free" "no-builtin-malloc" }
-attributes #16 = { nobuiltin nounwind "no-builtin-free" "no-builtin-malloc" }
-attributes #17 = { cold noreturn nounwind "no-builtin-free" "no-builtin-malloc" }
-attributes #18 = { "no-builtin-free" "no-builtin-malloc" }
-attributes #19 = { nounwind }
-attributes #20 = { nounwind allocsize(1) "no-builtin-free" "no-builtin-malloc" }
-attributes #21 = { nounwind willreturn memory(none) "no-builtin-free" "no-builtin-malloc" }
+attributes #11 = { nounwind "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #12 = { mustprogress nocallback nofree nosync nounwind willreturn memory(none) }
+attributes #13 = { mustprogress nounwind willreturn allockind("realloc") allocsize(1) memory(argmem: readwrite, inaccessiblemem: readwrite) "alloc-family"="malloc" "no-builtin-free" "no-builtin-malloc" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-cpu"="x86-64" "target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87" "tune-cpu"="generic" }
+attributes #14 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
+attributes #15 = { nocallback nofree nounwind willreturn memory(argmem: write) }
+attributes #16 = { nounwind "no-builtin-free" "no-builtin-malloc" }
+attributes #17 = { nounwind allocsize(1) "no-builtin-free" "no-builtin-malloc" }
+attributes #18 = { cold noreturn nounwind "no-builtin-free" "no-builtin-malloc" }
+attributes #19 = { "no-builtin-free" "no-builtin-malloc" }
+attributes #20 = { nounwind }
+attributes #21 = { nobuiltin nounwind "no-builtin-free" "no-builtin-malloc" }
+attributes #22 = { nounwind willreturn memory(none) "no-builtin-free" "no-builtin-malloc" }
 
 !llvm.module.flags = !{!0, !1, !2, !3}
 !llvm.ident = !{!4}

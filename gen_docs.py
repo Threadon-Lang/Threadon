@@ -15,7 +15,7 @@ KEYWORDS = {"import", "from", "lazyimport", "lazyfrom", "def", "puredef", "kerne
 TYPES = {"Int8", "Int16", "Int32", "Int64", "Int256", "UInt8", "UInt16", "UInt32",
          "UInt64", "UInt256", "Float16", "Float32", "Float64", "Bool", "String",
          "NoneType", "Int", "Float", "Number", "Builtin", "List", "Dict", "SIMD",
-         "Vec2", "Vec3", "IntStack", "IntQueue",
+         "SIMDMatrix", "Vec2", "Vec3", "IntStack", "IntQueue",
          "StackPop", "QueuePop", "IntSet", "StringIntMap", "IntStringMap",
          "IntLookup", "StringLookup"}
 TOKEN_RE = re.compile(
@@ -311,14 +311,20 @@ def main() -> Int32
 ))
 
 LIBS.append(dict(
-    key="simd", title="SIMD", tag="fixed-length vector type",
-    desc="A built-in fixed-length vector type with element-wise arithmetic, comparisons, indexing and kerneldef support.",
+    key="simd", title="SIMD", tag="fixed-length vector and matrix types",
+    desc="Fixed-length SIMD vectors and matrices with element-wise arithmetic, scalar broadcast, reductions, indexing and kerneldef support.",
     intro=("<p><code>SIMD</code> is a fixed-length vector type defined as <code>SIMD[ElementType, Length]</code>. "
            "Unlike <code>List</code>, a SIMD cannot be resized: it has a compile-time constant length and "
            "no mutator methods. Elements are stored in a flat LLVM vector, so operations like "
            "<code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>//</code>, <code>%</code> "
-           "and comparisons are lowered to single vector instructions. SIMD types can be nested, used in "
+           "and comparisons are lowered to vector instructions. SIMD types can be nested, used in "
            "<code>kerneldef</code> signatures, and passed by value with no garbage-collection overhead.</p>"
+           "<p>A scalar numeric value broadcasts to every lane when it is assigned to a SIMD variable. "
+           "<code>v.sum()</code> reduces a vector to one scalar. Lists can hold SIMD values, so "
+           "<code>List[SIMD[Float32, 8]]</code> is a growable array of vector chunks. "
+           "<code>SIMDMatrix[Elem, Width, Rows]</code> is a fixed 2-D matrix held in one flat vector; "
+           "<code>m[row]</code> reads a SIMD row and <code>m[row] = value</code> writes one. Native builds "
+           "select AVX-512 or AVX2 for these types when the host supports them.</p>"
            "<p>Allowed element types: all integer types (<code>Int8</code>..<code>Int256</code>, "
            "<code>UInt8</code>..<code>UInt256</code>), all float types (<code>Float16</code>, "
            "<code>Float32</code>, <code>Float64</code>), nested <code>SIMD</code>, and <code>Bool</code> "
@@ -326,36 +332,66 @@ LIBS.append(dict(
     example='''def main() -> Int32
     v: SIMD[Int32, 4] = [1, 2, 3, 4]
     u: SIMD[Int32, 4] = [10, 20, 30, 40]
-    print(v + u)        # [11, 22, 33, 44]
-    print(v * u)        # [10, 40, 90, 160]
-    print(v < u)        # [true, true, true, true]
-    print(len(v))       # 4
-    v[1] = 99
-    print(v)            # [1, 99, 3, 4]
-    print(v[-1])        # 4 (negative index wraps)
+    print(v + u)        # element-wise arithmetic
+    print(v < u)        # element-wise comparison
+    print(v.sum())      # horizontal reduction
+    print(len(v))       # compile-time length
+
+    x: SIMD[Float32, 4] = 2.5   # scalar broadcast
+    print(x)
+    x = 0.5
+    print(x)
+
+    rows: List[SIMD[Float32, 4]] = []
+    rows.reserve(8)
+    rows.append([1.0, 2.0, 3.0, 4.0])
+    more: List[SIMD[Float32, 4]] = rows.with_capacity(8)
+    more.append([9.0, 9.0, 9.0, 9.0])
+    print(more[0])
+
+    m: SIMDMatrix[Float32, 4, 2] = []
+    m[0] = [1.0, 2.0, 3.0, 4.0]
+    m[1] = 5.0          # broadcast row
+    print(m[0])
+    print(m[1])
     return 0''',
-    output="[11, 22, 33, 44]\n[10, 40, 90, 160]\n[true, true, true, true]\n4\n[1, 99, 3, 4]\n4",
+    output=("[11, 22, 33, 44]\n[true, true, true, true]\n10\n4\n"
+            "[2.500000, 2.500000, 2.500000, 2.500000]\n"
+            "[0.500000, 0.500000, 0.500000, 0.500000]\n"
+            "[9.000000, 9.000000, 9.000000, 9.000000]\n"
+            "[1.000000, 2.000000, 3.000000, 4.000000]\n"
+            "[5.000000, 5.000000, 5.000000, 5.000000]"),
     rows=[
-        ("<code>SIMD[Elem, N]</code>", "fixed-length vector type; <code>Elem</code> is an integer, float, <code>Bool</code> or nested <code>SIMD</code>"),
+        ("<code>SIMD[Elem, N]</code>", "fixed-length vector; <code>Elem</code> is an integer, float, <code>Bool</code> or nested <code>SIMD</code>"),
+        ("<code>SIMDMatrix[Elem, Width, Rows]</code>", "fixed 2-D matrix stored as one flat vector of <code>Width * Rows</code> lanes"),
         ("<code>len(v)</code>", "compile-time constant <code>Int64</code>"),
         ("<code>v + u</code>, <code>v - u</code>, <code>v * u</code>", "element-wise arithmetic on integer or float SIMD"),
         ("<code>v / u</code>, <code>v // u</code>, <code>v % u</code>", "division, floor division and remainder"),
         ("<code>v < u</code>, <code>v <= u</code>, <code>v == u</code>, ...", "element-wise comparison producing <code>SIMD[Bool, N]</code>"),
-        ("<code>v[i]</code>", "read element <code>i</code>; negative index wraps from the end"),
-        ("<code>v[i] = x</code>", "write element <code>i</code>; produces new SIMD"),
+        ("<code>v[i]</code>, <code>v[i] = x</code>", "read or write one lane; negative index wraps from the end"),
+        ("<code>v.sum()</code>", "horizontal reduction returning one value of the element type"),
+        ("<code>x: SIMD[Float32, 4] = 2.5</code>", "declare a vector by broadcasting a scalar to every lane"),
+        ("<code>x = 0.5</code>", "assign a scalar to an existing SIMD variable and broadcast it"),
+        ("<code>List[SIMD[Float32, 4]]</code>", "growable list of vector chunks; <code>append</code>, indexing and copying work as for any list"),
+        ("<code>xs.reserve(n)</code>", "grow the backing store to at least <code>n</code> elements without changing the length"),
+        ("<code>xs.with_capacity(n)</code>", "new empty list with room for <code>n</code> elements"),
+        ("<code>m[row]</code>", "read a row as <code>SIMD[Elem, Width]</code>; <code>m[row][col]</code> is one element"),
+        ("<code>m[row] = vector</code> / <code>m[row] = scalar</code>", "write a row from a SIMD value, or broadcast a scalar across it"),
         ("<code>nested: SIMD[SIMD[Int32, 2], 3] = [[1,2],[3,4],[5,6]]</code>", "nested SIMD flattens to a single vector"),
-        ("<code>kerneldef add(a: SIMD[Int32, 4], b: SIMD[Int32, 4]) -> SIMD[Int32, 4]</code>", "SIMD allowed in kerneldef signatures"),
+        ("<code>kerneldef add(a: SIMD[Int32, 4], b: SIMD[Int32, 4]) -> SIMD[Int32, 4]</code>", "SIMD and SIMDMatrix are allowed in kerneldef signatures"),
         ("<code>print(v)</code>", "prints as <code>[elem0, elem1, ...]</code>"),
     ],
     notes=[
         "SIMD has no <code>append</code>, <code>pop</code>, <code>insert</code> or <code>remove</code> — use <code>List</code> for dynamic collections.",
         "Slicing (<code>v[a:b]</code>) is not supported; SIMD is fixed-length.",
-        "Exponentiation (<code>**</code>) is not supported on SIMD.",
-        "Mixed-type operations are rejected: both operands must have the exact same SIMD type.",
+        "Exponentiation (<code>**</code>) and mixed SIMD/scalar arithmetic are not supported. Broadcast the scalar to a SIMD value first.",
         "Negative indices wrap Python-style: <code>v[-1]</code> is the last element. In <code>debug_mode=True</code> out-of-bounds is a runtime error; otherwise it returns garbage.",
         "Nested SIMD flattens to a single LLVM vector: <code>SIMD[SIMD[Int32, 3], 2]</code> becomes <code><6 x i32></code>.",
         "SIMD is a non-GC value type; no retain/release or copy-on-write occurs.",
         "Use <code>Bool</code> as the element type to store comparison masks explicitly: <code>SIMD[Bool, 4]</code>.",
+        "<code>SIMDMatrix</code> width must be a power of two no greater than 64, and the row count must be positive.",
+        "Initialize a matrix with <code>[]</code> and assign rows one at a time; a flat list literal is not accepted as a matrix initializer.",
+        "A <code>SIMDMatrix</code> is one flat LLVM vector. Keep matrices small (tiles rather than whole large matrices) because compile time grows with <code>Width * Rows</code>.",
     ],
 ))
 
@@ -966,96 +1002,105 @@ def main() -> Int32
 
 BENCHMARK_CASES = [
     dict(
-        name="bubblesort", ratio=0.81, checksum="3065",
+        name="bubblesort", ratio=1.11, checksum="3065",
         workload="Repeated bubble sort of a 24-element integer list; five reps, with list indexing and swaps.",
         rows=[
-            ("C++ (g++ -O2)", "0.235s", "0.004s", "0.004s", "baseline"),
-            ("Threadon (JIT/lli)", "0.312s", "0.101s", "0.099s", "23.17x slower"),
-            ("Threadon (native exe)", "0.497s", "0.004s", "0.003s", "0.81x faster"),
-            ("Python 3", "-", "0.018s", "0.018s", "4.09x slower"),
+            ("C++ (g++ -O2)", "0.300s", "0.004s", "0.004s", "baseline"),
+            ("Threadon (JIT/lli)", "0.389s", "0.110s", "0.108s", "24.51x slower"),
+            ("Threadon (native exe)", "0.535s", "0.004s", "0.004s", "1.11x faster"),
+            ("Python 3", "-", "0.022s", "0.020s", "4.97x slower"),
         ],
     ),
     dict(
-        name="collatz", ratio=0.77, checksum="22938602",
+        name="collatz", ratio=1.22, checksum="22938602",
         workload="Sum Collatz stopping times for starting values 1..200000; integer branches and modulo.",
         rows=[
-            ("C++ (g++ -O2)", "0.069s", "0.047s", "0.045s", "baseline"),
-            ("Threadon (JIT/lli)", "0.248s", "0.081s", "0.081s", "1.73x slower"),
-            ("Threadon (native exe)", "0.307s", "0.036s", "0.036s", "0.77x faster"),
-            ("Python 3", "-", "2.259s", "2.195s", "48.18x slower"),
+            ("C++ (g++ -O2)", "0.078s", "0.047s", "0.047s", "baseline"),
+            ("Threadon (JIT/lli)", "0.278s", "0.089s", "0.087s", "1.90x slower"),
+            ("Threadon (native exe)", "0.348s", "0.039s", "0.037s", "1.22x faster"),
+            ("Python 3", "-", "2.553s", "2.531s", "54.10x slower"),
         ],
     ),
     dict(
-        name="dotint", ratio=1.00, checksum="506996752750",
+        name="dotint", ratio=1.25, checksum="506996752750",
         workload="Integer dot product of two 4096-element lists, repeated 500 times; tight Int64 loop.",
         rows=[
-            ("C++ (g++ -O2)", "0.228s", "0.005s", "0.005s", "baseline"),
-            ("Threadon (JIT/lli)", "0.314s", "0.098s", "0.097s", "18.17x slower"),
-            ("Threadon (native exe)", "0.445s", "0.005s", "0.005s", "1.00x slower"),
-            ("Python 3", "-", "0.153s", "0.150s", "28.41x slower"),
+            ("C++ (g++ -O2)", "0.261s", "0.006s", "0.006s", "baseline"),
+            ("Threadon (JIT/lli)", "0.330s", "0.106s", "0.106s", "17.31x slower"),
+            ("Threadon (native exe)", "0.561s", "0.005s", "0.005s", "1.25x faster"),
+            ("Python 3", "-", "0.162s", "0.157s", "26.42x slower"),
         ],
     ),
     dict(
-        name="fibmod", ratio=0.84, checksum="815776844",
+        name="fibmod", ratio=0.96, checksum="815776844",
         workload="Two million iterations of an Int64 Fibonacci recurrence modulo 1000000007.",
         rows=[
-            ("C++ (g++ -O2)", "0.069s", "0.013s", "0.012s", "baseline"),
-            ("Threadon (JIT/lli)", "0.291s", "0.056s", "0.055s", "4.34x slower"),
-            ("Threadon (native exe)", "0.294s", "0.011s", "0.011s", "0.84x faster"),
-            ("Python 3", "-", "0.189s", "0.186s", "14.65x slower"),
+            ("C++ (g++ -O2)", "0.084s", "0.011s", "0.011s", "baseline"),
+            ("Threadon (JIT/lli)", "0.283s", "0.064s", "0.063s", "5.73x slower"),
+            ("Threadon (native exe)", "0.329s", "0.012s", "0.011s", "1.04x slower"),
+            ("Python 3", "-", "0.279s", "0.239s", "24.87x slower"),
         ],
     ),
     dict(
-        name="mandelbrot", ratio=0.98, checksum="4591641",
+        name="mandelbrot", ratio=0.999, checksum="4591641",
         workload="256x256 escape-time count with at most 255 Float64 iterations per pixel.",
         rows=[
-            ("C++ (g++ -O2)", "0.088s", "0.024s", "0.023s", "baseline"),
-            ("Threadon (JIT/lli)", "0.265s", "0.069s", "0.067s", "2.92x slower"),
-            ("Threadon (native exe)", "0.335s", "0.023s", "0.022s", "0.98x faster"),
-            ("Python 3", "-", "0.668s", "0.639s", "28.08x slower"),
+            ("C++ (g++ -O2)", "0.075s", "0.023s", "0.023s", "baseline"),
+            ("Threadon (JIT/lli)", "0.305s", "0.075s", "0.074s", "3.23x slower"),
+            ("Threadon (native exe)", "0.371s", "0.023s", "0.023s", "1.00x slower"),
+            ("Python 3", "-", "0.744s", "0.727s", "31.82x slower"),
         ],
     ),
     dict(
-        name="matmul", ratio=0.81, checksum="50921856",
+        name="matmul", ratio=1.29, checksum="50921856",
         workload="Integer matrix multiply over list-backed matrices (current n = 32), then a checksum over the result.",
         rows=[
-            ("C++ (g++ -O2)", "0.243s", "0.004s", "0.004s", "baseline"),
-            ("Threadon (JIT/lli)", "0.334s", "0.101s", "0.099s", "24.49x slower"),
-            ("Threadon (native exe)", "0.493s", "0.003s", "0.003s", "0.81x faster"),
-            ("Python 3", "-", "0.022s", "0.021s", "5.23x slower"),
+            ("C++ (g++ -O2)", "0.272s", "0.005s", "0.005s", "baseline"),
+            ("Threadon (JIT/lli)", "0.371s", "0.115s", "0.111s", "24.88x slower"),
+            ("Threadon (native exe)", "0.574s", "0.004s", "0.003s", "1.29x faster"),
+            ("Python 3", "-", "0.025s", "0.022s", "5.34x slower"),
         ],
     ),
     dict(
-        name="primes", ratio=1.03, checksum="2262",
+        name="primes", ratio=0.95, checksum="2262",
         workload="Count primes below 20000 by trial division with an early-exit inner loop.",
         rows=[
-            ("C++ (g++ -O2)", "0.076s", "0.006s", "0.006s", "baseline"),
-            ("Threadon (JIT/lli)", "0.240s", "0.051s", "0.050s", "8.33x slower"),
-            ("Threadon (native exe)", "0.347s", "0.006s", "0.006s", "1.03x slower"),
-            ("Python 3", "-", "0.047s", "0.043s", "7.61x slower"),
+            ("C++ (g++ -O2)", "0.073s", "0.006s", "0.006s", "baseline"),
+            ("Threadon (JIT/lli)", "0.268s", "0.058s", "0.055s", "9.04x slower"),
+            ("Threadon (native exe)", "0.361s", "0.007s", "0.007s", "1.05x slower"),
+            ("Python 3", "-", "0.064s", "0.050s", "9.90x slower"),
         ],
     ),
     dict(
-        name="sieve", ratio=0.75, checksum="1229",
+        name="sieve", ratio=1.25, checksum="1229",
         workload="Sieve of Eratosthenes up to 10000 over a List[Bool], then count the survivors.",
         rows=[
-            ("C++ (g++ -O2)", "0.243s", "0.004s", "0.004s", "baseline"),
-            ("Threadon (JIT/lli)", "0.305s", "0.100s", "0.097s", "24.59x slower"),
-            ("Threadon (native exe)", "0.459s", "0.003s", "0.003s", "0.75x faster"),
-            ("Python 3", "-", "0.021s", "0.017s", "5.04x slower"),
+            ("C++ (g++ -O2)", "0.286s", "0.005s", "0.004s", "baseline"),
+            ("Threadon (JIT/lli)", "0.366s", "0.109s", "0.107s", "22.10x slower"),
+            ("Threadon (native exe)", "0.529s", "0.004s", "0.004s", "1.25x faster"),
+            ("Python 3", "-", "0.020s", "0.020s", "4.11x slower"),
+        ],
+    ),
+    dict(
+        name="simd_nn", ratio=6.40, checksum="67240034304.000000",
+        workload="Dense 256 to 256 to 256 to 64 feed-forward network over 500 iterations, using SIMD[Float32, 8] chunks and fused multiply-add.",
+        rows=[
+            ("C++ (g++ -O2)", "0.285s", "0.086s", "0.086s", "baseline"),
+            ("Threadon (native exe)", "0.874s", "0.013s", "0.013s", "6.40x faster"),
+            ("Python 3", "-", "0.182s", "0.166s", "2.12x slower"),
         ],
     ),
 ]
 
 BENCHMARK_RUN = dict(
-    date="2026-11-26", runs=3, inline_threshold=0,
+    date="2026-12-03", runs=3, inline_threshold=0,
     environment="core dumps disabled by benchmark/run.py",
 )
 
 EARLIER_BENCHMARK_RATIOS = [
-    ("collatz", 0.75), ("dotint", 0.99), ("fibmod", 0.98),
-    ("mandelbrot", 0.92), ("matmul", 0.77), ("sieve", 0.92),
-    ("bubblesort", 1.20), ("primes", 1.06),
+    ("collatz", 1.33), ("dotint", 1.01), ("fibmod", 1.02),
+    ("mandelbrot", 1.09), ("matmul", 1.30), ("sieve", 1.09),
+    ("bubblesort", 0.83), ("primes", 0.94),
 ]
 
 
@@ -1358,6 +1403,8 @@ def cheatsheet_page():
          "Printed with six decimals. <code>--flag-inf</code> rejects non-finite values."),
         ("Other", "<code>Bool</code>, <code>String</code>, <code>NoneType</code>",
          "Strings are immutable byte strings."),
+        ("SIMD", "<code>SIMD[Elem, N]</code>, <code>SIMDMatrix[Elem, W, R]</code>",
+         "Fixed-length vectors and matrices; element-wise ops, broadcast, <code>.sum()</code>."),
         ("Collections", "<code>List[T]</code>, <code>Dict[K, V]</code>",
          "Passed by value; helpers return new values."),
         ("User types", "<code>struct</code>, <code>class</code>, <code>union</code>",
@@ -1616,8 +1663,8 @@ def performance_page():
               "a user pays when running <code>threadon --run</code>. Compilation is reported "
               "separately so it does not pollute execution numbers. Every case prints a "
               "checksum and the runner verifies that C++, Threadon and Python agree.</p>\n"
-              "<p><code>vs C++</code> is <code>median / C++ median</code>. Values below 1 are "
-              "faster; values above 1 are slower. Timings move between machines, so treat "
+              "<p><code>vs C++</code> is <code>C++ median / median</code>. Values above 1 are "
+              "faster; values below 1 are slower. Timings move between machines, so treat "
               "differences near 1 as parity rather than a win.</p>")
 
     checklist = bullets([
@@ -1643,20 +1690,20 @@ def performance_page():
 
 
 def benchmark_verdict(ratio: float) -> str:
-    if ratio < 1:
+    if ratio > 1:
         return f"{ratio:.2f}x faster"
     if ratio == 1:
         return "tie"
-    return f"{ratio:.2f}x slower"
+    return f"{1 / ratio:.2f}x slower"
 
 
 def benchmarks_page():
     headline = []
     for case in BENCHMARK_CASES:
         label = benchmark_verdict(case["ratio"])
-        if case["ratio"] < 1:
+        if case["ratio"] > 1:
             cell = f'<span class="good">{label}</span>'
-        elif case["ratio"] > 1:
+        elif case["ratio"] < 1:
             cell = f'<span class="bad">{label}</span>'
         else:
             cell = label
@@ -1669,8 +1716,9 @@ def benchmarks_page():
                + str(BENCHMARK_RUN["runs"]) + " fresh-process samples per case, Threadon "
                  "compiled from the repository with <code>-O "
                + str(BENCHMARK_RUN["inline_threshold"]) + "</code>. The headline column is "
-               "the native executable versus <code>g++ -O2</code>. Six of eight cases are "
-               "faster, one is a tie and one is slightly slower.</p>")
+               "the native executable versus <code>g++ -O2</code>. Six of nine cases are "
+               "faster and three are slightly slower. The SIMD neural-network case is "
+               "<strong>6.40x faster</strong> than the scalar C++ reference.</p>")
 
     details = []
     for case in BENCHMARK_CASES:
@@ -1702,7 +1750,8 @@ def benchmarks_page():
         "<code>compile</code> is wall time to build the artefact once; <code>-</code> means an interpreted language has no build step.",
         "<code>median</code> and <code>best</code> are wall times over fresh process launches, so JIT startup is included in the <code>Threadon (JIT/lli)</code> rows.",
         "<code>result</code> is the checksum printed by the program. Every implementation agreed in every case.",
-        "<code>vs C++</code> is median divided by the C++ median. The C++ row is the baseline.",
+        "<code>vs C++</code> is the C++ median divided by the case median. Values above 1.00x mean Threadon is faster; values below 1.00x mean it is slower.",
+        "SIMD cases are native-only: <code>lli</code> cannot lower every SIMD feature, so the JIT row is skipped for <code>simd_nn</code>.",
         "Small arithmetic cases such as <code>dotint</code> and <code>matmul</code> are dominated by ~0.1s of JIT startup, which is why the JIT ratio looks much worse there than in <code>collatz</code>.",
         "Differences around 1.00x are noise on this machine. Re-run with <code>--runs 10</code> before drawing conclusions.",
     ])
@@ -1710,13 +1759,13 @@ def benchmarks_page():
     earlier_rows = []
     for name, ratio in EARLIER_BENCHMARK_RATIOS:
         label = benchmark_verdict(ratio)
-        cls = "good" if ratio < 1 else "bad" if ratio > 1 else ""
+        cls = "good" if ratio > 1 else "bad" if ratio < 1 else ""
         cell = f'<span class="{cls}">{label}</span>' if cls else label
         earlier_rows.append((f"<code>{name}</code>", cell))
     earlier = ("<p>An earlier recorded run of the same cases produced these Threadon-native "
                "ratios. It is kept here because timings move between runs and machines: the "
-               "ordering is stable, but the last decimal is not. Both runs put six cases at "
-               "or below 1.00x and two slightly above it.</p>\n"
+               "ordering is stable, but the last decimal is not. Both runs put six cases "
+               "faster than C++ and the rest slightly slower.</p>\n"
                + table(("Case", "Threadon native vs C++"), earlier_rows))
 
     body = "\n".join([
@@ -2387,6 +2436,7 @@ compiler, the compiler wins; if it disagrees with a detailed page, tell us.</p>
     ["Names, layout, comments", "<a href=\"basics.html\">Basics</a>"],
     ["Text, interpolation, templates", "<a href=\"strings.html\">Strings</a>"],
     ["Scalar types, groups, ranges", "<a href=\"types.html\">Types</a>"],
+    ["SIMD vectors and matrices", "<a href=\"simd.html\">SIMD</a>"],
     ["Changing values and scope", "<a href=\"variables.html\">Variables</a>"],
     ["Arithmetic and precedence", "<a href=\"operators.html\">Operators</a>"],
     ["Conversions", "<a href=\"casts.html\">Casts</a>"],
@@ -2543,6 +2593,36 @@ callee changes a caller's value. See <a href="references.html">References</a>.</
 <p>More conversions and their error messages are on the
 <a href="casts.html">Casts</a> page.</p>
 '''),
+        sec("simd", "SIMD vectors and matrices", '''
+<p>SIMD is a fixed-length vector type: <code>SIMD[ElementType, Length]</code>.
+Elements are stored in a flat LLVM vector; element-wise arithmetic,
+comparisons, indexing and horizontal reduction are single vector instructions.
+<code>SIMDMatrix[Elem, Width, Rows]</code> is a fixed 2-D matrix in one flat
+vector; <code>m[row]</code> reads a SIMD row and <code>m[row] = value</code>
+writes one. Both types can appear in <code>kerneldef</code> signatures and
+are passed by value with no GC overhead. Native builds use AVX-512 or AVX2
+when the host supports them. See <a href="simd.html">SIMD</a> for the full
+reference.</p>
+''' + pre('''def main() -> Int32
+    v: SIMD[Int32, 4] = [1, 2, 3, 4]
+    u: SIMD[Int32, 4] = [10, 20, 30, 40]
+    print(v + u)           # element-wise arithmetic
+    print(v < u)           # element-wise comparison
+    print(v.sum())         # horizontal reduction
+    print(len(v))          # compile-time length
+
+    x: SIMD[Float32, 4] = 2.5    # scalar broadcast
+    print(x)
+    x = 0.5
+    print(x)
+
+    m: SIMDMatrix[Float32, 4, 2] = []
+    m[0] = [1.0, 2.0, 3.0, 4.0]
+    m[1] = 5.0                 # broadcast row
+    print(m[0])
+    print(m[1])
+    return 0
+''') + out("[11, 22, 33, 44]\n[true, true, true, true]\n10\n4\n[2.500000, 2.500000, 2.500000, 2.500000]\n[0.500000, 0.500000, 0.500000, 0.500000]\n[1.000000, 2.000000, 3.000000, 4.000000]\n[5.000000, 5.000000, 5.000000, 5.000000]")),
         sec("collections", "Lists, dicts and iteration", '''
 <p>List literals use <code>[a, b, c]</code>, dict literals use
 <code>{"key": value}</code>. Indexing is <code>xs[0]</code> and a one-colon
@@ -2740,6 +2820,9 @@ with <code>python3 -m threadon --exe tour tour.th</code>.</p>
     "No bitwise operators; use the <a href=\"bitops.html\">bitops</a> module.",
     "No raw pointers or pointer arithmetic; <code>^</code> is the only reference form.",
     "No hex/binary/octal literals, no chained <code>**</code>, no unary <code>+</code> and no slice step.",
+    "<code>SIMD</code> has no <code>append</code>, <code>pop</code>, <code>insert</code>, <code>remove</code>, slicing or <code>**</code>; scalar arithmetic requires broadcast.",
+    "<code>SIMDMatrix</code> width must be a power of two up to 64; initialize with <code>[]</code> and assign rows; flat list literals are rejected.",
+    "Large <code>SIMDMatrix</code> values compile slowly because they become one giant LLVM vector; keep matrices tile-sized.",
 ]) + '''
 <p>That is the language. Every item above has a dedicated page linked from the
 <a href="index.html">home page</a> and from the navigation bar.</p>

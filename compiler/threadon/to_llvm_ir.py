@@ -9,10 +9,13 @@ from .builtins import (
     BUILTIN_SIGS,
     common_numeric_type,
     is_simd_type,
+    is_simdmatrix_type,
     is_union_type,
     simd_elem_and_size,
     simd_flat_lanes,
     simd_leaf_type,
+    simdmatrix_elem_width_rows,
+    simdmatrix_flat_lanes,
     union_members,
 )
 from .to_high_ir import SSAValue, IRPhi
@@ -260,6 +263,16 @@ class LLVMIRCompiler:
                     self.out.append(f"declare {t} @{intrin}({t}) #0")
                 elif intrin.startswith("llvm.memcpy."):
                     self.out.append(f"declare void @{intrin}(i8*, i8*, i64, i1) #0")
+                elif intrin.startswith("llvm.experimental.vector.reduce.fadd.v"):
+                    # Vector reduction intrinsic: returns vector with sum in first element
+                    # Format: llvm.experimental.vector.reduce.fadd.v{N}{float_suffix}
+                    # Example: llvm.experimental.vector.reduce.fadd.v8f32
+                    parts = intrin.split("fadd.v")
+                    lanes = int(parts[1][0])
+                    suffix = parts[1][1:]
+                    t = {"f16": "half", "f32": "float", "f64": "double"}[suffix]
+                    vec_type = f"<{lanes} x {t}>"
+                    self.out.append(f"declare {vec_type} @{intrin}({vec_type}) #0")
             self.out.append("")
             self.out.append('attributes #0 = { nounwind readnone speculatable willreturn }')
 
@@ -436,6 +449,11 @@ class LLVMIRCompiler:
             # lowered to a single flat vector of the innermost scalar type.
             leaf = simd_leaf_type(t)
             return f"<{simd_flat_lanes(t)} x {self.to_llvm_type(leaf)}>"
+        if is_simdmatrix_type(t):
+            # SIMDMatrix is a flat vector of element_type * (vector_width * row_count)
+            elem, width, rows = simdmatrix_elem_width_rows(t)
+            flat_lanes = simdmatrix_flat_lanes(t)
+            return f"<{flat_lanes} x {self.to_llvm_type(elem)}>"
         if isinstance(t, str) and t.startswith("List[") and t.endswith("]"):
             elem = self.to_llvm_type(t[5:-1])
             return f"{{ i64, i64, {elem}* }}"
@@ -473,6 +491,25 @@ class LLVMIRCompiler:
     def _is_unsigned(self, t):
         return isinstance(t, str) and t.startswith("UInt")
 
+    def _function_uses_simd(self, func):
+        """Check if a function uses SIMD types in params or return type."""
+        if is_simd_type(func.return_type) or is_simdmatrix_type(func.return_type):
+            return True
+        for _, ptype, _ in func.params:
+            if is_simd_type(ptype) or is_simdmatrix_type(ptype):
+                return True
+        # Also check instructions for SIMD operations
+        for block in func.blocks:
+            for instr in block.instructions:
+                if instr.op in ("simd_init", "simd_get", "simd_set", "simd_sum", "simd_broadcast"):
+                    return True
+                if instr.result and (is_simd_type(instr.result.type) or is_simdmatrix_type(instr.result.type)):
+                    return True
+                for arg in instr.args:
+                    if isinstance(arg, SSAValue) and (is_simd_type(arg.type) or is_simdmatrix_type(arg.type)):
+                        return True
+        return False
+
     def emit_function(self, func):
         entry = func.blocks[0] if func.blocks else None
 
@@ -494,6 +531,12 @@ class LLVMIRCompiler:
         self.current_func = func
         self.current_func_name = func.name
         self.current_func_entry_label = func.blocks[0].label if func.blocks else None
+        self._result_producers = {
+            id(instr.result): instr
+            for block in func.blocks
+            for instr in block.instructions
+            if getattr(instr, "result", None) is not None
+        }
         try:
             self._release_plan = self._compute_release_plan(func)
         except ThreadonError:
@@ -1329,6 +1372,29 @@ class LLVMIRCompiler:
             elem_llvm = self.to_llvm_type(elem)
             elem_float = elem_llvm in FLOAT_LLVM_TYPES
             elem_unsigned = self._is_unsigned(simd_leaf_type(left.type))
+            # Fuse ``acc + a * b`` into a single FMA when the target supports
+            # it.  The now-dead ``fmul`` is removed by LLVM, so this reliably
+            # replaces a multiply plus an add with one instruction on AVX2/
+            # AVX-512 targets.
+            if elem_float and elem_llvm in ("float", "double") and op == "add":
+                producers = getattr(self, "_result_producers", {})
+                for mul_side, addend in ((left, right), (right, left)):
+                    producer = producers.get(id(mul_side))
+                    if (
+                        producer is not None
+                        and producer.op == "mul"
+                        and len(producer.args) == 2
+                    ):
+                        a, b = producer.args
+                        suffix = self._float_suffix(elem_llvm)
+                        a_op = self.operand(a)
+                        b_op = self.operand(b)
+                        c_op = self.operand(addend)
+                        return [
+                            f"{res} = call {vec_type} @llvm.fma.{suffix}"
+                            f"({vec_type} {a_op}, {vec_type} {b_op}, "
+                            f"{vec_type} {c_op})"
+                        ]
             if elem_float and op in ("div", "floordiv", "mod"):
                 # Float SIMD div/floordiv/mod: element-wise via scalar intrinsics
                 # since vector intrinsics don't exist
@@ -2511,11 +2577,26 @@ class LLVMIRCompiler:
         if op == "simd_init":
             return self._emit_simd_init(res, rtype, instr)
 
+        if op == "simdmatrix_init":
+            return self._emit_simdmatrix_init(res, rtype, instr)
+
+        if op == "simd_broadcast":
+            return self._emit_simd_broadcast(res, rtype, instr)
+
+        if op == "simd_sum":
+            return self._emit_simd_sum(res, rtype, instr)
+
         if op == "simd_get":
             return self._emit_simd_get(res, instr)
 
         if op == "simd_set":
             return self._emit_simd_set(res, instr)
+
+        if op == "simdmatrix_get":
+            return self._emit_simdmatrix_get(res, instr)
+
+        if op == "simdmatrix_set":
+            return self._emit_simdmatrix_set(res, instr)
 
         if op == "select":
             return self._emit_select(res, instr)
@@ -3011,6 +3092,10 @@ class LLVMIRCompiler:
             return self._emit_list_insert(res, args)
         if fname == "remove":
             return self._emit_list_remove(res, args)
+        if fname == "reserve":
+            return self._emit_list_reserve(res, args)
+        if fname == "with_capacity":
+            return self._emit_list_with_capacity(res, args)
 
         return f"; unknown builtin {fname}"
 
@@ -4845,6 +4930,18 @@ class LLVMIRCompiler:
             return (8, 8)
         if llvm_type == "i256":
             return (32, 32)
+        # Vector types: <N x T>
+        if llvm_type.startswith("<") and llvm_type.endswith(">"):
+            # Parse <N x T>
+            inner = llvm_type[1:-1]
+            if " x " in inner:
+                n_str, elem_type = inner.split(" x ", 1)
+                try:
+                    n = int(n_str.strip())
+                    elem_size, elem_align = self._size_and_align(elem_type.strip())
+                    return (n * elem_size, elem_align)
+                except ValueError:
+                    pass
         if llvm_type.endswith("*"):
             return (8, 8)
         if llvm_type.startswith("%union"):
@@ -5336,6 +5433,149 @@ class LLVMIRCompiler:
             current = dst
         return lines
 
+    def _emit_simdmatrix_init(self, res, rtype, instr):
+        """Emit SIMDMatrix initialization from flat list of elements or zero-init."""
+        simdmatrix_type = instr.result.type
+        elem_type, vector_width, row_count = simdmatrix_elem_width_rows(simdmatrix_type)
+        flat_lanes = simdmatrix_flat_lanes(simdmatrix_type)
+        vec_type = rtype or self.to_llvm_type(simdmatrix_type)
+        scalar_type = self.to_llvm_type(elem_type)
+        lines = []
+        
+        # Args: [elem_type, vector_width, row_count, flat_lanes, ...elements]
+        # For zero-init, there are no element args (only 4 args)
+        element_args = instr.args[4:] if len(instr.args) > 4 else []
+        
+        if not element_args:
+            # Zero initialization - build element by element
+            current = "undef"
+            # Use 0.0 for floats, 0 for integers
+            zero_val = "0" if elem_type in ("Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64") else "0.0"
+            for i in range(flat_lanes):
+                dst = res if i == flat_lanes - 1 else f"{res}_z{i}"
+                lines.append(
+                    f"{dst} = insertelement {vec_type} {current}, {scalar_type} {zero_val}, i32 {i}"
+                )
+                current = dst
+            return lines
+        
+        # Flatten element values
+        flat = self._simd_flatten_values(element_args, lines)
+        if len(flat) != flat_lanes:
+            raise compile_error(
+                f"SIMDMatrix literal requires exactly {flat_lanes} lanes, got {len(flat)}"
+            )
+        current = "undef"
+        for i, (lane, _) in enumerate(flat):
+            dst = res if i == flat_lanes - 1 else f"{res}_in{i}"
+            lines.append(
+                f"{dst} = insertelement {vec_type} {current}, {scalar_type} {lane}, i32 {i}"
+            )
+            current = dst
+        return lines
+
+    def _emit_simd_broadcast(self, res, rtype, instr):
+        """Broadcast a scalar value to all lanes of a SIMD vector."""
+        simd_type = instr.result.type
+        vec_type = rtype or self.to_llvm_type(simd_type)
+        scalar_type = self.to_llvm_type(simd_leaf_type(simd_type))
+        lanes = simd_flat_lanes(simd_type)
+        lines = []
+        # Get the scalar operand
+        scalar = instr.args[2]
+        scalar_op = self.operand(scalar)
+        # Create vector by inserting the scalar into each lane
+        current = "undef"
+        for i in range(lanes):
+            dst = res if i == lanes - 1 else f"{res}_bc{i}"
+            lines.append(
+                f"{dst} = insertelement {vec_type} {current}, {scalar_type} {scalar_op}, i32 {i}"
+            )
+            current = dst
+        return lines
+
+    def _emit_simd_sum(self, res, rtype, instr):
+        """Emit horizontal sum reduction using llvm.vector.reduce.fadd intrinsic."""
+        simd_val = instr.args[2]
+        vec_type = self.to_llvm_type(simd_val.type)
+        scalar_type = self.to_llvm_type(simd_leaf_type(simd_val.type))
+        lanes = simd_flat_lanes(simd_val.type)
+        lines = []
+        val_op = self.operand(simd_val)
+
+        if lanes == 1:
+            lines.append(f"{res} = {val_op}")
+            return lines
+
+        # Determine if float or integer
+        leaf = simd_leaf_type(instr.args[2].type)
+        is_float = leaf in ("Float16", "Float32", "Float64")
+
+        if is_float:
+            # Use FMA-based horizontal sum for better performance
+            # Use llvm.fma intrinsic for vector FMA: fma(a, b, c) = a * b + c
+            lanes = simd_flat_lanes(simd_val.type)
+            vec_type = self.to_llvm_type(simd_val.type)
+            
+            # Create 1.0 vector once (outside the loop)
+            one_vec = f"{res}_one"
+            lines.append(f"{one_vec} = insertelement {vec_type} undef, float 1.0, i32 0")
+            # Duplicate 1.0 across all lanes
+            dup_one = f"{res}_dup_one"
+            mask_str = ", ".join(["i32 0"] * lanes)
+            lines.append(f"{dup_one} = shufflevector {vec_type} {one_vec}, {vec_type} undef, <{lanes} x i32> <{mask_str}>")
+            
+            # For horizontal sum, we can use FMA with 1.0 as multiplier: fma(x, 1.0, y) = x + y
+            # This enables FMA instruction usage on supported architectures
+            current = val_op
+            step = 0
+            stride = lanes // 2
+            while stride >= 1:
+                mask_parts = []
+                for i in range(lanes):
+                    if i < stride:
+                        mask_parts.append(f"i32 {i + stride}")
+                    else:
+                        mask_parts.append("i32 0")
+                mask_str = ", ".join(mask_parts)
+                step += 1
+                shuffled = f"{res}_shuf{step}"
+                added = f"{res}_add{step}"
+                lines.append(
+                    f"{shuffled} = shufflevector {vec_type} {current}, {vec_type} {current}, <{lanes} x i32> <{mask_str}>"
+                )
+                # fma(current, 1.0, shuffled) = current + shuffled
+                lines.append(f"{added} = call {vec_type} @llvm.fma.{self._float_suffix(scalar_type)}({vec_type} {current}, {vec_type} {dup_one}, {vec_type} {shuffled})")
+                current = added
+                stride //= 2
+            lines.append(f"{res} = extractelement {vec_type} {current}, i32 0")
+            return lines
+        else:
+            # For integers, use shuffle+add tree (no intrinsic available)
+            add_instr = "add"
+            current = val_op
+            stride = lanes // 2
+            step = 0
+            while stride >= 1:
+                mask_parts = []
+                for i in range(lanes):
+                    if i < stride:
+                        mask_parts.append(f"i32 {i + stride}")
+                    else:
+                        mask_parts.append("i32 0")
+                mask_str = ", ".join(mask_parts)
+                step += 1
+                shuffled = f"{res}_shuf{step}"
+                added = f"{res}_add{step}"
+                lines.append(
+                    f"{shuffled} = shufflevector {vec_type} {current}, {vec_type} {current}, <{lanes} x i32> <{mask_str}>"
+                )
+                lines.append(f"{added} = {add_instr} {vec_type} {current}, {shuffled}")
+                current = added
+                stride //= 2
+            lines.append(f"{res} = extractelement {vec_type} {current}, i32 0")
+        return lines
+
     def _emit_simd_get(self, res, instr):
         obj, idx = instr.args
         obj_type = obj.type
@@ -5501,6 +5741,178 @@ class LLVMIRCompiler:
                 f"{dst} = insertelement {vec_type} {current}, {scalar_type} {lane}, i64 {off}"
             )
             current = dst
+        return lines
+
+    def _emit_simdmatrix_get(self, res, instr):
+        """Emit SIMDMatrix[row] - extract a SIMD vector row from the matrix."""
+        obj, idx = instr.args
+        obj_type = obj.type
+        elem_type, vector_width, row_count = simdmatrix_elem_width_rows(obj_type)
+        matrix_vec_type = self.to_llvm_type(obj.type)  # Flat matrix vector type
+        row_vec_type = self.to_llvm_type(f"SIMD[{elem_type},{vector_width}]")
+        scalar_type = self.to_llvm_type(elem_type)
+        lines = []
+        idx64 = self._emit_idx64_lines(
+            res, "smxg", idx, lines,
+            "Error: SIMDMatrix index out of bounds\n",
+            f"SIMDMatrix index on {obj_type}",
+        )
+        idx_llvm = self.to_llvm_type(idx.type)
+        idx_op = self.operand(idx)
+        base = res.lstrip("%")
+        # Bounds check
+        if self.debug_mode:
+            self.used_c_runtime.add("exit")
+            msg = "Error: SIMDMatrix index out of bounds\n"
+            msg_global = self._string_global(msg)
+            msg_size = len(msg.encode("utf-8")) + 1
+            ctx = self._string_global(f"SIMDMatrix index on {obj_type}")
+            bad = f"{base}_oob"
+            ok = f"{base}_ok"
+            oob = f"%{base}_oobc"
+            if self._is_unsigned(idx.type):
+                lines.append(f"{oob} = icmp uge i64 {idx64}, {row_count}")
+                lines.append(f"br i1 {oob}, label %{bad}, label %{ok}")
+            else:
+                neg = f"%{base}_neg"
+                lines.append(f"{neg} = icmp slt {idx_llvm} {idx_op}, 0")
+                lines.append(f"br i1 {neg}, label %{bad}, label %chk_{base}")
+                lines.append(f"chk_{base}:")
+                lines.append(f"{oob} = icmp uge i64 {idx64}, {row_count}")
+                lines.append(f"br i1 {oob}, label %{bad}, label %{ok}")
+            lines.append(f"{bad}:")
+            lines.append(
+                f"  %{base}_emsg = getelementptr inbounds "
+                f"[{msg_size} x i8], [{msg_size} x i8]* {msg_global}, i64 0, i64 0"
+            )
+            lines.append(
+                f"  call void @__threadon_debug_error(i8* %{base}_emsg, i8* {ctx})"
+            )
+            lines.append("  unreachable")
+            lines.append(f"{ok}:")
+            lines.append(f"  br label %after_bounds_{base}")
+            lines.append(f"after_bounds_{base}:")
+        # For non-debug, apply Python-style negative index wrap-around
+        unsigned = self._is_unsigned(idx.type)
+        if not self.debug_mode and not unsigned:
+            neg_check = f"%{base}_negc"
+            pos_idx = f"%{base}_pos"
+            lines.append(f"{neg_check} = icmp slt {idx_llvm} {idx_op}, 0")
+            lines.append(
+                f"{pos_idx} = select i1 {neg_check}, "
+                f"i64 {row_count}, i64 0"
+            )
+            adj_idx = f"%{base}_adj"
+            lines.append(f"{adj_idx} = add i64 {idx64}, {pos_idx}")
+            idx64 = adj_idx
+        # Calculate element offset: row_index * vector_width
+        # Use i32 since vector sizes are within i32 range
+        stride_mul = f"{res}_stride"
+        lines.append(f"{stride_mul} = mul i64 {idx64}, {vector_width}")
+        # Extract the row as a SIMD vector
+        # The matrix is stored as flat vector <N x element_type>
+        # We need to extract elements [row*vector_width, row*vector_width + vector_width)
+        matrix_op = self.operand(obj, materialize=False)
+        # Extract elements one by one
+        current = "undef"
+        for i in range(vector_width):
+            off = f"{res}_off{i}"
+            lines.append(f"{off} = add i64 {stride_mul}, {i}")
+            # Truncate to i32 for extractelement/insertelement
+            off32 = f"{off}_32"
+            lines.append(f"{off32} = trunc i64 {off} to i32")
+            lane = f"{res}_lane{i}"
+            lines.append(f"{lane} = extractelement {matrix_vec_type} {matrix_op}, i32 {off32}")
+            dst = res if i == vector_width - 1 else f"{res}_part{i}"
+            lines.append(f"{dst} = insertelement {row_vec_type} {current}, {scalar_type} {lane}, i32 {i}")
+            current = dst
+        # Only emit final assignment if current is not already res
+        if current != res:
+            lines.append(f"{res} = {current}")
+        return lines
+
+    def _emit_simdmatrix_set(self, res, instr):
+        """Emit SIMDMatrix[row] = value - set a SIMD vector row in the matrix."""
+        obj, idx, val = instr.args
+        obj_type = obj.type
+        elem_type, vector_width, row_count = simdmatrix_elem_width_rows(obj_type)
+        vec_type = self.to_llvm_type(obj.type)
+        scalar_type = self.to_llvm_type(elem_type)
+        lines = []
+        idx64 = self._emit_idx64_lines(
+            res, "smxs", idx, lines,
+            "Error: SIMDMatrix index out of bounds\n",
+            f"SIMDMatrix set on {obj_type}",
+        )
+        idx_llvm = self.to_llvm_type(idx.type)
+        idx_op = self.operand(idx)
+        base = res.lstrip("%")
+        # Bounds check (similar to get)
+        if self.debug_mode:
+            self.used_c_runtime.add("exit")
+            msg = "Error: SIMDMatrix index out of bounds\n"
+            msg_global = self._string_global(msg)
+            msg_size = len(msg.encode("utf-8")) + 1
+            ctx = self._string_global(f"SIMDMatrix set on {obj_type}")
+            bad = f"{base}_oob"
+            ok = f"{base}_ok"
+            oob = f"%{base}_oobc"
+            if self._is_unsigned(idx.type):
+                lines.append(f"{oob} = icmp uge i64 {idx64}, {row_count}")
+                lines.append(f"br i1 {oob}, label %{bad}, label %{ok}")
+            else:
+                neg = f"%{base}_neg"
+                lines.append(f"{neg} = icmp slt {idx_llvm} {idx_op}, 0")
+                lines.append(f"br i1 {neg}, label %{bad}, label %chk_{base}")
+                lines.append(f"chk_{base}:")
+                lines.append(f"{oob} = icmp uge i64 {idx64}, {row_count}")
+                lines.append(f"br i1 {oob}, label %{bad}, label %{ok}")
+            lines.append(f"{bad}:")
+            lines.append(
+                f"  %{base}_emsg = getelementptr inbounds "
+                f"[{msg_size} x i8], [{msg_size} x i8]* {msg_global}, i64 0, i64 0"
+            )
+            lines.append(
+                f"  call void @__threadon_debug_error(i8* %{base}_emsg, i8* {ctx})"
+            )
+            lines.append("  unreachable")
+            lines.append(f"{ok}:")
+            lines.append(f"  br label %after_bounds_{base}")
+            lines.append(f"after_bounds_{base}:")
+        # For non-debug, apply Python-style negative index wrap-around
+        unsigned = self._is_unsigned(idx.type)
+        if not self.debug_mode and not unsigned:
+            neg_check = f"%{base}_negc"
+            pos_idx = f"%{base}_pos"
+            lines.append(f"{neg_check} = icmp slt {idx_llvm} {idx_op}, 0")
+            lines.append(
+                f"{pos_idx} = select i1 {neg_check}, "
+                f"i64 {row_count}, i64 0"
+            )
+            adj_idx = f"%{base}_adj"
+            lines.append(f"{adj_idx} = add i64 {idx64}, {pos_idx}")
+            idx64 = adj_idx
+        # Similar to simd_set: extract, insert, reconstruct
+        matrix_op = self.operand(obj, materialize=False)
+        val_op = self.operand(val, materialize=False)
+        current = matrix_op
+        # Calculate base flat index: row_index * vector_width
+        stride_mul = f"{res}_stride"
+        lines.append(f"{stride_mul} = mul i64 {idx64}, {vector_width}")
+        for i in range(vector_width):
+            off = f"{res}_off{i}"
+            lines.append(f"{off} = add i64 {stride_mul}, {i}")
+            # Truncate to i32 for insertelement
+            off32 = f"{off}_32"
+            lines.append(f"{off32} = trunc i64 {off} to i32")
+            lane = f"{res}_lane{i}"
+            lines.append(f"{lane} = extractelement <{vector_width} x {scalar_type}> {val_op}, i32 {i}")
+            dst = res if i == vector_width - 1 else f"{res}_part{i}"
+            lines.append(f"{dst} = insertelement {vec_type} {current}, {scalar_type} {lane}, i32 {off32}")
+            current = dst
+        # Only emit final assignment if current is not already res
+        if current != res:
+            lines.append(f"{res} = {current}")
         return lines
 
     def _emit_wide_index_guard(self, res, tag, idx, lines, msg, ctx):
@@ -6035,6 +6447,118 @@ class LLVMIRCompiler:
             lines.append(
                 f"{res} = phi {llvm_type} [ {res_f}, %{done} ], [ {obj_op}, %{nf} ]"
             )
+        return lines
+
+    def _emit_list_reserve(self, res, args):
+        """Ensure list has at least `n` capacity without changing length.
+        Returns the (potentially updated) list."""
+        obj, n_val = args
+        obj_type = obj.type
+        elem_type = obj_type[5:-1]
+        elem_llvm = self.to_llvm_type(elem_type)
+        llvm_type = self.to_llvm_type(obj.type)
+        obj_op = self.operand(obj)
+        n_val_op = self.operand(n_val)
+
+        # Ensure n is i64 for comparison with capacity
+        n_op = f"{res}_n64"
+        lines = [
+            f"{n_op} = sext i32 {n_val_op} to i64"
+        ]
+
+        # Use a fresh prefix to avoid conflicts with "res" literal
+        prefix = self._fresh_reg("lrsv")
+        lenv = f"{prefix}_len"
+        capv = f"{prefix}_cap"
+        data = f"{prefix}_data"
+        lines.append(
+            f"{prefix}_len = extractvalue {llvm_type} {obj_op}, 0"
+        )
+        lines.append(
+            f"{prefix}_cap = extractvalue {llvm_type} {obj_op}, 1"
+        )
+        lines.append(
+            f"{prefix}_data = extractvalue {llvm_type} {obj_op}, 2"
+        )
+
+        # For reserve, always reallocate (simpler, avoids complex control flow)
+        # This is fine since reserve is typically called on empty/small lists
+        size = self._llvm_sizeof(elem_llvm)
+        total = f"{prefix}_total"
+        lines.append(f"{total} = mul i64 {n_op}, {size}")
+        raw = f"{prefix}_raw"
+        lines.append(f"{raw} = call i8* @__threadon_gc_alloc(i64 {total}, i64 0)")
+        new_data = f"{prefix}_ndata"
+        lines.append(f"{new_data} = bitcast i8* {raw} to {elem_llvm}*")
+        
+        # Copy existing elements to new buffer (inline loop)
+        prefix_nopct = prefix.lstrip('%')
+        copy_loop = f"{prefix_nopct}_copy_loop"
+        copy_done = f"{prefix_nopct}_copy_done"
+        iphi = f"{prefix}_copy_iphi"
+        
+        # Pre-header for the copy loop
+        pre_copy = f"{prefix_nopct}_precopy"
+        lines.append(f"br label %{prefix_nopct}_precopy")
+        lines.append(f"{prefix_nopct}_precopy:")
+        lines.append(f"br label %{copy_loop}")
+        lines.append(f"{copy_loop}:")
+        lines.append(f"{iphi} = phi i64 [ 0, %{prefix_nopct}_precopy ], [ {iphi}_next, %{prefix_nopct}_copy_nxt ]")
+        cond = f"{prefix}_copy_cond"
+        lines.append(f"{cond} = icmp sge i64 {iphi}, {lenv}")
+        lines.append(f"br i1 {cond}, label %{prefix_nopct}_copy_done, label %{prefix_nopct}_copy_body")
+        
+        lines.append(f"{prefix_nopct}_copy_body:")
+        src_gep = f"{prefix}_copy_sg"
+        lines.append(f"{src_gep} = getelementptr {elem_llvm}, {elem_llvm}* {data}, i64 {iphi}")
+        lines.append(f"{prefix}_copy_sv = load {elem_llvm}, {elem_llvm}* {src_gep}")
+        dst_gep = f"{prefix}_copy_dg"
+        lines.append(f"{dst_gep} = getelementptr {elem_llvm}, {elem_llvm}* {new_data}, i64 {iphi}")
+        lines.append(f"store {elem_llvm} {prefix}_copy_sv, {elem_llvm}* {dst_gep}")
+        lines.append(f"br label %{prefix_nopct}_copy_nxt")
+        
+        lines.append(f"{prefix_nopct}_copy_nxt:")
+        lines.append(f"{iphi}_next = add i64 {iphi}, 1")
+        lines.append(f"br label %{prefix_nopct}_copy_loop")
+        
+        lines.append(f"{prefix_nopct}_copy_done:")
+        
+        # Release old buffer
+        old_data_i8 = f"{prefix}_old_i8"
+        lines.append(f"{old_data_i8} = bitcast {elem_llvm}* {data} to i8*")
+        lines.append(f"call void @__threadon_gc_release(i8* {old_data_i8})")
+        
+        # Build new list with new buffer - use temporary names for insertvalue chain
+        v0 = f"{res}_v0"
+        v1 = f"{res}_v1"
+        lines.append(f"{v0} = insertvalue {llvm_type} undef, i64 {lenv}, 0")
+        lines.append(f"{v1} = insertvalue {llvm_type} {v0}, i64 {n_op}, 1")
+        lines.append(f"{res} = insertvalue {llvm_type} {v1}, {elem_llvm}* {new_data}, 2")
+        return lines
+
+    def _emit_list_with_capacity(self, res, args):
+        """Create a new empty list with reserved capacity."""
+        obj, n_val = args
+        obj_type = obj.type
+        elem_type = obj_type[5:-1]  # obj is List[T]
+        elem_llvm = self.to_llvm_type(elem_type)
+        llvm_type = self.to_llvm_type(obj_type)
+        lines = []
+        n_op = self._emit_idx64_lines(res, "cap", n_val, lines)
+
+        size = self._llvm_sizeof(elem_llvm)
+        total = f"{res}_total"
+        lines.append(f"{total} = mul i64 {n_op}, {size}")
+        raw = f"{res}_raw"
+        lines.append(f"{raw} = call i8* @__threadon_gc_alloc(i64 {total}, i64 0)")
+        data = f"{res}_data"
+        lines.append(f"{data} = bitcast i8* {raw} to {elem_llvm}*")
+
+        v0 = f"{res}_v0"
+        v1 = f"{res}_v1"
+        lines.append(f"{v0} = insertvalue {llvm_type} undef, i64 0, 0")
+        lines.append(f"{v1} = insertvalue {llvm_type} {v0}, i64 {n_op}, 1")
+        lines.append(f"{res} = insertvalue {llvm_type} {v1}, {elem_llvm}* {data}, 2")
         return lines
 
     def _parse_dict_kv_types(self, dict_type):

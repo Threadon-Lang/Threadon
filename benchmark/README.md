@@ -39,7 +39,7 @@ python3 benchmark/run.py --installed                # benchmark installed packag
 | `median` | Median wall time over `--runs` fresh process launches. |
 | `best` | Fastest of those runs. |
 | `result` | Checksum printed by the program. All implementations must agree. |
-| `vs C++` | `median / C++ median`; values above 1 mean slower than C++. |
+| `vs C++` | `C++ median / median`; values above 1 mean faster than C++. |
 
 Fresh processes are timed deliberately: JIT startup and dynamic linking are
 part of the cost a user pays when running a program. Compilation is reported
@@ -50,6 +50,7 @@ deterministic and prints a checksum, which makes it easy to spot a bad port.
 
 - **mandelbrot** — 256×256 escape-time count, max 255 iterations (floating point).
 - **primes** — count primes below 20,000 by trial division (integer arithmetic).
+- **simd_nn** — dense 256→256→256→64 feed-forward network using SIMD[Float32, 8] weight chunks.
 
 Each case directory contains the same program as `<name>.th`, `<name>.cpp` and
 `<name>.py`.

@@ -6,9 +6,13 @@ from .builtins import (
     FLOAT_TYPES,
     common_numeric_type,
     is_simd_type,
+    is_simdmatrix_type,
     is_union_type,
     simd_elem_and_size,
+    simd_flat_lanes,
     simd_with_leaf,
+    simdmatrix_elem_width_rows,
+    simdmatrix_flat_lanes,
     union_members,
     union_str,
 )
@@ -752,6 +756,56 @@ class SSABuilder:
             return v
         return value
 
+    def _emit_simd_broadcast(self, simd_type, scalar_value):
+        """Broadcast a scalar value to all lanes of a SIMD type."""
+        simd_elem, simd_size = simd_elem_and_size(simd_type)
+        if simd_elem is None or simd_size is None:
+            return scalar_value  # Fallback, should not happen for valid SIMD types
+
+        # Cast scalar to the SIMD element type if needed
+        if scalar_value.type != simd_elem:
+            cast_val = self.new_temp(simd_elem)
+            self.current_block.add_instr(
+                IRInstr(
+                    "cast",
+                    [scalar_value, simd_elem],
+                    result=cast_val,
+                )
+            )
+            scalar_value = cast_val
+
+        # Create a SIMD vector with all lanes set to the scalar value
+        v = self.new_temp(simd_type)
+        self.current_block.add_instr(
+            IRInstr(
+                "simd_broadcast",
+                [simd_elem, str(simd_size), scalar_value],
+                result=v,
+            )
+        )
+        return v
+
+    def _emit_simd_sum(self, simd_val, simd_type):
+        """Emit horizontal sum reduction for SIMD vector."""
+        simd_elem, simd_size = simd_elem_and_size(simd_type)
+        if simd_elem is None or simd_size is None:
+            # Fallback to scalar extracts
+            result = self.new_temp(simd_elem)
+            self.current_block.add_instr(
+                IRInstr("undef", [], result=result)
+            )
+            return result
+
+        v = self.new_temp(simd_elem)
+        self.current_block.add_instr(
+            IRInstr(
+                "simd_sum",
+                [simd_elem, str(simd_size), simd_val],
+                result=v,
+            )
+        )
+        return v
+
 
     @staticmethod
     def _prepare_union_stores(block, val, target_type, source_type):
@@ -1315,7 +1369,7 @@ class SSABuilder:
         return (
             isinstance(obj_type, str)
             and obj_type.startswith("List[")
-            and expr.method in ("append", "pop", "insert", "remove")
+            and expr.method in ("append", "pop", "insert", "remove", "reserve", "with_capacity")
         )
 
     def _mutator_root(self, expr):
@@ -1690,6 +1744,10 @@ class SSABuilder:
 
         rhs = self.emit_expr(node.expr)
 
+        # Handle scalar broadcast to SIMD type
+        if is_simd_type(node.var_type) and not is_simd_type(rhs.type):
+            rhs = self._emit_simd_broadcast(node.var_type, rhs)
+
         if (
             is_union_type(rhs.type)
             and is_union_type(node.var_type)
@@ -1773,6 +1831,11 @@ class SSABuilder:
 
         rhs = self.emit_expr(node.expr)
 
+        # Handle scalar broadcast to SIMD type
+        var_type = self.var_types.get(node.name)
+        if var_type and is_simd_type(var_type) and not is_simd_type(rhs.type):
+            rhs = self._emit_simd_broadcast(var_type, rhs)
+
         if not self._is_local_var(node.name) and hasattr(self, 'module_var_names') and node.name in self.module_var_names:
             # module-level variable: atomic store
             self.current_block.add_instr(
@@ -1825,6 +1888,13 @@ class SSABuilder:
                 value = self._wrap_union(value, value_type)
             elif is_simd_type(base.type):
                 pass
+            elif is_simdmatrix_type(base.type):
+                # SIMDMatrix[row] = value - a scalar broadcasts across the whole row.
+                elem_type, vector_width, _ = simdmatrix_elem_width_rows(base.type)
+                if not is_simd_type(value.type):
+                    value = self._emit_simd_broadcast(
+                        f"SIMD[{elem_type},{vector_width}]", value
+                    )
             elif isinstance(base.type, str) and base.type.startswith("List["):
                 value_type = base.type[5:-1]
                 value = self._wrap_union(value, value_type)
@@ -1848,6 +1918,14 @@ class SSABuilder:
                 self.current_block.add_instr(
                     IRInstr(
                         "simd_set",
+                        [base, idx, value],
+                        result=new,
+                    )
+                )
+            elif is_simdmatrix_type(base.type):
+                self.current_block.add_instr(
+                    IRInstr(
+                        "simdmatrix_set",
                         [base, idx, value],
                         result=new,
                     )
@@ -3231,6 +3309,10 @@ class SSABuilder:
         owner = expr.owner or expr.obj_type
         obj_type = expr.obj_type
 
+        # Handle SIMD.sum() - horizontal reduction
+        if is_simd_type(obj_type) and expr.method == "sum" and not expr.args:
+            return self._emit_simd_sum(obj_val, obj_type)
+
         if owner != obj_type:
             owner_fields = self.module.types.get(owner, {})
 
@@ -3274,7 +3356,7 @@ class SSABuilder:
             if (
                 isinstance(obj_type, str)
                 and obj_type.startswith("List[")
-                and expr.method in ("append", "insert", "remove")
+                and expr.method in ("append", "insert", "remove", "reserve", "with_capacity")
                 and args
             ):
                 elem_type = obj_type[5:-1]
@@ -3865,6 +3947,39 @@ class SSABuilder:
                 )
                 return v
 
+            if expr.type is not None and is_simdmatrix_type(expr.type):
+                # SIMDMatrix initialization from list literal
+                # For empty list, create zero-initialized flat vector
+                elem_type, vector_width, row_count = simdmatrix_elem_width_rows(expr.type)
+                flat_lanes = simdmatrix_flat_lanes(expr.type)
+                if len(elems) == 0:
+                    # Zero initialization
+                    v = self.new_temp(expr.type)
+                    self.current_block.add_instr(
+                        IRInstr(
+                            "simdmatrix_init",
+                            [elem_type, str(vector_width), str(row_count), str(flat_lanes)],
+                            result=v,
+                        )
+                    )
+                    return v
+                # Non-empty list: flatten elements
+                if len(elems) != flat_lanes:
+                    raise compile_error(
+                        f"SIMDMatrix literal requires exactly {flat_lanes} elements, "
+                        f"got {len(elems)}",
+                        line=getattr(expr, "lineno", None),
+                    )
+                v = self.new_temp(expr.type)
+                self.current_block.add_instr(
+                    IRInstr(
+                        "simdmatrix_init",
+                        [elem_type, str(vector_width), str(row_count), str(flat_lanes)] + elems,
+                        result=v,
+                    )
+                )
+                return v
+
             if (
                 expr.type is not None
                 and expr.type.startswith("List[")
@@ -3970,6 +4085,15 @@ class SSABuilder:
                 v = self.new_temp(elem_type)
                 self.current_block.add_instr(
                     IRInstr("simd_get", [obj, idx], result=v)
+                )
+                return v
+
+            if is_simdmatrix_type(obj_type):
+                # SIMDMatrix[row] returns a SIMD vector (row)
+                elem_type, vector_width, _ = simdmatrix_elem_width_rows(obj_type)
+                v = self.new_temp(f"SIMD[{elem_type},{vector_width}]")
+                self.current_block.add_instr(
+                    IRInstr("simdmatrix_get", [obj, idx], result=v)
                 )
                 return v
 

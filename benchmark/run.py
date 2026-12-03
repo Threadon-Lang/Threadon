@@ -36,6 +36,10 @@ class BenchmarkError(RuntimeError):
     pass
 
 
+class BenchmarkSkipped(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class Implementation:
     key: str
@@ -90,6 +94,15 @@ def lli_command(ir_path: Path) -> list[str]:
     return cmd
 
 
+def _uses_simd(source_path: Path) -> bool:
+    """Check if Threadon source uses SIMD types."""
+    try:
+        content = source_path.read_text()
+        return "SIMD[" in content
+    except Exception:
+        return False
+
+
 def build_plan(
     impl: Implementation,
     case: str,
@@ -102,6 +115,10 @@ def build_plan(
     base = source_dir / case
     env = threadon_env(use_installed)
     threadon_cmd = [sys.executable, "-m", "threadon", "-O", str(inline_threshold)]
+
+    # Skip JIT for SIMD cases (lli doesn't support vector types)
+    if impl.key == "threadon-jit" and _uses_simd(base.with_suffix(".th")):
+        raise BenchmarkSkipped(f"{case}: SIMD not supported by lli")
 
     if impl.key == "cpp":
         exe = build_dir / f"{case}_cpp"
@@ -213,9 +230,14 @@ def report(case: str, results: list[Result]) -> None:
     print("-" * len(header))
     for index, r in enumerate(results):
         compile_s = f"{r.compile_time:.3f}s" if r.compile_time is not None else "-"
-        if cpp_median is not None:
-            ratio = r.median / cpp_median
-            ratio_s = f"{ratio:.2f}x {'slower' if ratio >= 1 else 'faster'}"
+        if cpp_median is not None and r.median > 0:
+            speedup = cpp_median / r.median
+            if r.impl.key == "cpp":
+                ratio_s = "baseline"
+            elif speedup >= 1:
+                ratio_s = f"{speedup:.2f}x faster"
+            else:
+                ratio_s = f"{1.0 / speedup:.2f}x slower"
         else:
             ratio_s = "-"
         print(
@@ -318,6 +340,8 @@ def main() -> int:
                         args.inline_threshold,
                     )
                 )
+            except BenchmarkSkipped as exc:
+                print(f"  {impl.name}: skipped ({exc})")
             except BenchmarkError as exc:
                 failed = True
                 print(f"  {impl.name}: FAILED: {exc}")

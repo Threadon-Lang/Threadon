@@ -121,7 +121,31 @@ def _run_tool(cmd, **kwargs):
         )
 
 
+def _check_simd_support(llvm):
+    """Check if LLVM IR uses SIMD vector types and warn about JIT limitations."""
+    # Check for vector types like <N x T> which indicate SIMD usage
+    if re.search(r"<\d+\s+x\s+\w+>", llvm):
+        return (
+            "Error: SIMD types detected in LLVM IR.\n"
+            "  The JIT runner (lli) does not support SIMD vector types due to\n"
+            "  limitations in the garbage collector runtime with vector alignment.\n"
+            "  Please use '--exe' to build a native executable instead:\n"
+            "    threadon your_file.th --exe output_name\n"
+            "  Then run the executable directly:\n"
+            "    ./output_name"
+        )
+    return None
+
+
 def run_llvm(llvm, capture=False, loads=None, library_dirs=None):
+    # Check for SIMD usage before attempting JIT execution
+    simd_error = _check_simd_support(llvm)
+    if simd_error:
+        print(simd_error, file=sys.stderr)
+        return subprocess.CompletedProcess(
+            args=["lli"], returncode=1, stdout="", stderr=simd_error
+        )
+
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         ir_path = td / "main.ll"
@@ -223,6 +247,29 @@ def _python_link_flags():
         return []
 
 
+def _cpu_mattr_flags():
+    """Return ``llc -mattr`` flags for the host SIMD instruction set."""
+    try:
+        with open("/proc/cpuinfo", "r") as f:
+            cpuinfo = f.read().lower()
+    except OSError:
+        return []
+
+    flags = []
+    if all(
+        feature in cpuinfo
+        for feature in ("avx512f", "avx512vl", "avx512bw", "avx512dq")
+    ):
+        flags += ["+avx512f", "+avx512vl", "+avx512bw", "+avx512dq"]
+    elif "avx2" in cpuinfo:
+        flags.append("+avx2")
+    elif "avx" in cpuinfo:
+        flags.append("+avx")
+    if flags and "fma" in cpuinfo:
+        flags.append("+fma")
+    return flags
+
+
 def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
     """Compile the (patched, harnessed) LLVM IR to a native executable."""
     out_path = Path(out_path)
@@ -242,11 +289,24 @@ def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
             )
             if result.returncode == 0 and opt_ir.exists():
                 ir = opt_ir
+        mattr = _cpu_mattr_flags()
+        llc_cmd = [llc, "-O2", "-filetype=obj", "-o", str(obj)]
+        if mattr:
+            llc_cmd.append("-mattr=" + ",".join(mattr))
+        llc_cmd.append(str(ir))
         result = _run_tool(
-            [llc, "-O2", "-filetype=obj", "-o", str(obj), str(ir)],
+            llc_cmd,
             capture_output=True,
             text=True,
         )
+        if result.returncode != 0 and mattr:
+            # Older LLVM versions may not know every host feature.  Fall back
+            # to the generic target rather than failing the whole build.
+            result = _run_tool(
+                [llc, "-O2", "-filetype=obj", "-o", str(obj), str(ir)],
+                capture_output=True,
+                text=True,
+            )
         if result.returncode != 0:
             tool_error(f"{llc} failed:\n{result.stderr}")
         objs = [str(obj)]

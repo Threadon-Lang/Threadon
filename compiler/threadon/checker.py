@@ -6,8 +6,10 @@ from .builtins import (
     FLOAT_TYPES,
     is_list_type,
     is_simd_type,
+    is_simdmatrix_type,
     is_union_type,
     simd_elem_and_size,
+    simdmatrix_elem_width_rows,
     union_members,
 )
 from .errors import abort, report_warning
@@ -1206,6 +1208,7 @@ class KernelChecker:
 
     KERNEL_BUILTINS = {"len", "std.range"}
     LIST_METHODS = {"append", "pop", "insert", "remove"}
+    SIMD_METHODS = {"sum", "sum_int"}
     ITERATOR_METHODS = {"done", "value", "advance"}
 
     def __init__(self, native_functions=None, global_vars=None):
@@ -1240,7 +1243,7 @@ class KernelChecker:
                name.startswith("_ix") and name[3:].isdigit()
 
     def _check_type(self, t, what):
-        if t in ALL_INT_TYPES or t in FLOAT_TYPES or t == "Bool":
+        if t in ALL_INT_TYPES or t in FLOAT_TYPES or t == "Bool" or t == "NoneType":
             return
         if is_list_type(t):
             self._check_type(t[5:-1], f"{what} element")
@@ -1251,6 +1254,12 @@ class KernelChecker:
             if size is None or size <= 0:
                 self.error(f"SIMD length must be positive in {what}")
             return
+        if is_simdmatrix_type(t):
+            elem, width, rows = simdmatrix_elem_width_rows(t)
+            self._check_type(elem, f"{what} element")
+            if width is None or width <= 0 or rows is None or rows <= 0:
+                self.error(f"SIMDMatrix dimensions must be positive in {what}")
+            return
         if is_union_type(t) and all(
             member in ALL_INT_TYPES or member in FLOAT_TYPES or member == "Bool"
             for member in union_members(t)
@@ -1258,7 +1267,7 @@ class KernelChecker:
             return
         self.error(
             f"Kernel function '{self.func_name}' {what} must be an integer, "
-            f"float, Bool, List or SIMD type, got '{t}'"
+            f"float, Bool, List, SIMD or SIMDMatrix type, got '{t}'"
         )
 
     def check_function(self, func):
@@ -1423,6 +1432,12 @@ class KernelChecker:
                 if method not in self.LIST_METHODS:
                     self.error(
                         f"Kernel function '{self.func_name}' may not call list "
+                        f"method '{method}'"
+                    )
+            elif isinstance(obj_type, str) and is_simd_type(obj_type):
+                if method not in self.SIMD_METHODS:
+                    self.error(
+                        f"Kernel function '{self.func_name}' may not call SIMD "
                         f"method '{method}'"
                     )
             elif isinstance(obj_type, str) and obj_type == "std.Iterable":

@@ -1,0 +1,140 @@
+# SIMD Neural Network Benchmark
+#
+# A dense 256 -> 256 -> 256 -> 64 feed-forward network.  Every layer consumes
+# the full previous activation vector, so the work is real (no dead rows).
+# Weights are laid out as SIMD[Float32, 8] chunks and each dot product is
+# accumulated with four independent SIMD accumulators.  The independent
+# accumulators hide FMA latency; without them the dot product is a single
+# serial dependency chain.
+
+def main() -> Int32
+    input_size: Int32 = 256
+    hidden_size: Int32 = 256
+    output_size: Int32 = 64
+    chunks: Int32 = input_size / 8
+    hidden_chunks: Int32 = hidden_size / 8
+    i: Int32 = 0
+    j: Int32 = 0
+    c: Int32 = 0
+
+    # Layer 1 weights: hidden_size rows x input_size, as SIMD[8] chunks.
+    w1: List[SIMD[Float32, 8]] = []
+    while i < hidden_size:
+        c = 0
+        while c < chunks:
+            b: SIMD[Float32, 8] = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+            w1.append(b)
+            c += 1
+        i += 1
+
+    # Layer 2 weights: hidden_size rows x hidden_size.
+    w2: List[SIMD[Float32, 8]] = []
+    i = 0
+    while i < hidden_size:
+        c = 0
+        while c < hidden_chunks:
+            b2: SIMD[Float32, 8] = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+            w2.append(b2)
+            c += 1
+        i += 1
+
+    # Layer 3 weights: output_size rows x hidden_size.
+    w3: List[SIMD[Float32, 8]] = []
+    i = 0
+    while i < output_size:
+        c = 0
+        while c < hidden_chunks:
+            b3: SIMD[Float32, 8] = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+            w3.append(b3)
+            c += 1
+        i += 1
+
+    # Input activation vector of length input_size.
+    x0: List[SIMD[Float32, 8]] = []
+    c = 0
+    while c < chunks:
+        xb: SIMD[Float32, 8] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        x0.append(xb)
+        c += 1
+
+    checksum: Float32 = 0.0
+    iter: Int32 = 0
+    while iter < 500:
+        # Layer 1 -> hidden1 (hidden_size activations as SIMD[8] blocks).
+        hidden1: List[SIMD[Float32, 8]] = []
+        hidden1.reserve(hidden_chunks)
+        i = 0
+        while i < hidden_size:
+            outb: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            j = 0
+            while j < 8:
+                acc0: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                acc1: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                acc2: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                acc3: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                c = 0
+                while c < chunks:
+                    acc0 = acc0 + w1[(i + j) * chunks + c] * x0[c]
+                    acc1 = acc1 + w1[(i + j) * chunks + c + 1] * x0[c + 1]
+                    acc2 = acc2 + w1[(i + j) * chunks + c + 2] * x0[c + 2]
+                    acc3 = acc3 + w1[(i + j) * chunks + c + 3] * x0[c + 3]
+                    c += 4
+                acc: SIMD[Float32, 8] = acc0 + acc1 + acc2 + acc3
+                v: Float32 = acc.sum() + 0.25
+                if v < 0.0:
+                    v = 0.0
+                outb[j] = v
+                j += 1
+            hidden1.append(outb)
+            i += 8
+
+        # Layer 2 -> hidden2.
+        hidden2: List[SIMD[Float32, 8]] = []
+        hidden2.reserve(hidden_chunks)
+        i = 0
+        while i < hidden_size:
+            outb2: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            j = 0
+            while j < 8:
+                b0: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                b1: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                b2: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                b3: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                c = 0
+                while c < hidden_chunks:
+                    b0 = b0 + w2[(i + j) * hidden_chunks + c] * hidden1[c]
+                    b1 = b1 + w2[(i + j) * hidden_chunks + c + 1] * hidden1[c + 1]
+                    b2 = b2 + w2[(i + j) * hidden_chunks + c + 2] * hidden1[c + 2]
+                    b3 = b3 + w2[(i + j) * hidden_chunks + c + 3] * hidden1[c + 3]
+                    c += 4
+                acc2: SIMD[Float32, 8] = b0 + b1 + b2 + b3
+                v2: Float32 = acc2.sum() + 0.5
+                if v2 < 0.0:
+                    v2 = 0.0
+                outb2[j] = v2
+                j += 1
+            hidden2.append(outb2)
+            i += 8
+
+        # Layer 3 -> output.
+        i = 0
+        while i < output_size:
+            c0: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            c1: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            c2: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            c3: SIMD[Float32, 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            c = 0
+            while c < hidden_chunks:
+                c0 = c0 + w3[i * hidden_chunks + c] * hidden2[c]
+                c1 = c1 + w3[i * hidden_chunks + c + 1] * hidden2[c + 1]
+                c2 = c2 + w3[i * hidden_chunks + c + 2] * hidden2[c + 2]
+                c3 = c3 + w3[i * hidden_chunks + c + 3] * hidden2[c + 3]
+                c += 4
+            acc3: SIMD[Float32, 8] = c0 + c1 + c2 + c3
+            checksum += acc3.sum() + 1.0
+            i += 1
+
+        iter += 1
+
+    print(checksum)
+    return 0

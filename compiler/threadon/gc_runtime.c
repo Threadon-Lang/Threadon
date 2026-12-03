@@ -34,8 +34,9 @@
 #include <sched.h>
 #include <time.h>
 
-#define GC_HEADER_WORDS 6
-#define GC_HEADER_SIZE  ((uint64_t)(GC_HEADER_WORDS * 8)) /* 48, keeps 8-byte payload alignment */
+#define GC_HEADER_WORDS 8
+#define GC_HEADER_SIZE  ((uint64_t)(GC_HEADER_WORDS * 8)) /* 64, aligned for SIMD payloads */
+#define GC_ALIGNMENT    64 /* keep payloads aligned for AVX2/AVX-512 vectors */
 #define GC_MAGIC        0x5448524541444f4eULL            /* "THREADON" */
 #define GC_MAX_THREADS  128
 #define GC_SNAPSHOT_WORDS 8192
@@ -274,10 +275,13 @@ void *__threadon_gc_alloc(uint64_t size, uint64_t kind) {
     (void)kind;
     gc_init_env();
 
-    uint64_t total = (size + GC_HEADER_SIZE + 7) & ~((uint64_t)7);
+    uint64_t total = (size + GC_HEADER_SIZE + GC_ALIGNMENT - 1) &
+                     ~((uint64_t)GC_ALIGNMENT - 1);
     if (total < GC_HEADER_SIZE) total = GC_HEADER_SIZE;
 
-    void *raw = malloc((size_t)total);
+    /* SIMD payloads are loaded/stored with aligned AVX instructions, so the
+       payload (raw + GC_HEADER_SIZE) must be at least 32/64-byte aligned. */
+    void *raw = aligned_alloc(GC_ALIGNMENT, (size_t)total);
     if (raw == 0) abort();
     GCBlock *b = (GCBlock *)raw;
 

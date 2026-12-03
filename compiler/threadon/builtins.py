@@ -49,6 +49,54 @@ def is_simd_type(t):
     )
 
 
+def is_simdmatrix_type(t):
+    """Whether ``t`` is a SIMDMatrix type string (e.g. ``SIMDMatrix[Float32,8,256]``)."""
+    if not isinstance(t, str):
+        return False
+    return t.startswith("SIMDMatrix[") and t.endswith("]")
+
+
+def simdmatrix_elem_width_rows(t):
+    """Return ``(element_type, vector_width, row_count)`` for a SIMDMatrix type, or ``(None, None, None)``."""
+    if not is_simdmatrix_type(t):
+        return None, None, None
+    inner = t[11:-1]  # Remove "SIMDMatrix[" and "]"
+    parts = _split_top_level(inner)
+    if len(parts) != 3:
+        return None, None, None
+    try:
+        vector_width = int(parts[1].strip())
+        row_count = int(parts[2].strip())
+    except (TypeError, ValueError):
+        return None, None, None
+    return parts[0].strip(), vector_width, row_count
+
+
+def simdmatrix_flat_lanes(t):
+    """Total number of scalar lanes when a SIMDMatrix type is flattened."""
+    elem, width, rows = simdmatrix_elem_width_rows(t)
+    if elem is None:
+        return 0
+    return width * rows
+
+
+def simdmatrix_leaf_type(t):
+    """Scalar element type of a SIMDMatrix type."""
+    elem, _, _ = simdmatrix_elem_width_rows(t)
+    return elem
+
+
+def is_valid_simdmatrix_type(t):
+    """Validate a SIMDMatrix type."""
+    elem, width, rows = simdmatrix_elem_width_rows(t)
+    if elem is None or width is None or rows is None:
+        return False
+    if width <= 0 or rows <= 0:
+        return False
+    allowed = set(ALL_INT_TYPES) | set(FLOAT_TYPES) | {"Bool"}
+    return elem in allowed
+
+
 def simd_elem_and_size(t):
     """Return ``(element_type, size)`` for a SIMD type, or ``(None, None)``."""
     if not is_simd_type(t):
