@@ -450,10 +450,14 @@ class LLVMIRCompiler:
             leaf = simd_leaf_type(t)
             return f"<{simd_flat_lanes(t)} x {self.to_llvm_type(leaf)}>"
         if is_simdmatrix_type(t):
-            # SIMDMatrix is a flat vector of element_type * (vector_width * row_count)
+            # SIMDMatrix is a fixed-size List[SIMD[Elem, Width]]
+            # LLVM type: { i64 len, i64 cap, <Width x Elem>* data }
             elem, width, rows = simdmatrix_elem_width_rows(t)
-            flat_lanes = simdmatrix_flat_lanes(t)
-            return f"<{flat_lanes} x {self.to_llvm_type(elem)}>"
+            if elem is None or width is None or rows is None:
+                return "i32"
+            elem_llvm = self.to_llvm_type(elem)
+            row_vec_type = f"<{width} x {elem_llvm}>"
+            return f"{{ i64, i64, {row_vec_type}* }}"
         if isinstance(t, str) and t.startswith("List[") and t.endswith("]"):
             elem = self.to_llvm_type(t[5:-1])
             return f"{{ i64, i64, {elem}* }}"
@@ -5434,44 +5438,111 @@ class LLVMIRCompiler:
         return lines
 
     def _emit_simdmatrix_init(self, res, rtype, instr):
-        """Emit SIMDMatrix initialization from flat list of elements or zero-init."""
+        """Emit SIMDMatrix initialization as fixed-size List[SIMD[Elem, Width]]."""
         simdmatrix_type = instr.result.type
         elem_type, vector_width, row_count = simdmatrix_elem_width_rows(simdmatrix_type)
         flat_lanes = simdmatrix_flat_lanes(simdmatrix_type)
-        vec_type = rtype or self.to_llvm_type(simdmatrix_type)
         scalar_type = self.to_llvm_type(elem_type)
+        row_vec_type = f"<{vector_width} x {scalar_type}>"
+        # Result type is { i64 len, i64 cap, <Width x Elem>* data }
+        struct_type = rtype or self.to_llvm_type(simdmatrix_type)
         lines = []
         
         # Args: [elem_type, vector_width, row_count, flat_lanes, ...elements]
-        # For zero-init, there are no element args (only 4 args)
         element_args = instr.args[4:] if len(instr.args) > 4 else []
         
-        if not element_args:
-            # Zero initialization - build element by element
-            current = "undef"
-            # Use 0.0 for floats, 0 for integers
-            zero_val = "0" if elem_type in ("Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64") else "0.0"
-            for i in range(flat_lanes):
-                dst = res if i == flat_lanes - 1 else f"{res}_z{i}"
-                lines.append(
-                    f"{dst} = insertelement {vec_type} {current}, {scalar_type} {zero_val}, i32 {i}"
-                )
-                current = dst
-            return lines
+        self.used_gc = True
         
-        # Flatten element values
-        flat = self._simd_flatten_values(element_args, lines)
-        if len(flat) != flat_lanes:
-            raise compile_error(
-                f"SIMDMatrix literal requires exactly {flat_lanes} lanes, got {len(flat)}"
-            )
-        current = "undef"
-        for i, (lane, _) in enumerate(flat):
-            dst = res if i == flat_lanes - 1 else f"{res}_in{i}"
-            lines.append(
-                f"{dst} = insertelement {vec_type} {current}, {scalar_type} {lane}, i32 {i}"
-            )
-            current = dst
+        # Allocate row_count row vectors
+        elem_llvm = self.to_llvm_type(elem_type)
+        row_size = self._llvm_sizeof(row_vec_type)
+        total_bytes = f"{res}_total_bytes"
+        lines.append(f"{total_bytes} = mul i64 {row_count}, {row_size}")
+        raw_ptr = f"{res}_raw_ptr"
+        lines.append(f"{raw_ptr} = call i8* @__threadon_gc_alloc(i64 {total_bytes}, i64 0)")
+        data_ptr = f"{res}_data_ptr"
+        lines.append(f"{data_ptr} = bitcast i8* {raw_ptr} to {row_vec_type}*")
+        
+        zero_val = "0" if elem_type in ("Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64") else "0.0"
+        
+        if not element_args:
+            # Zero initialization - fill each row with zeros
+            current_row = "undef"
+            for i in range(vector_width):
+                dst = f"{res}_zero_row_part{i}" if i < vector_width - 1 else f"{res}_zero_row"
+                lines.append(f"{dst} = insertelement {row_vec_type} {current_row}, {scalar_type} {zero_val}, i32 {i}")
+                current_row = dst
+            # Store the zero row to all row_count positions
+            for row_idx in range(row_count):
+                row_ptr = f"{res}_row_ptr_{row_idx}"
+                lines.append(f"{row_ptr} = getelementptr {row_vec_type}, {row_vec_type}* {data_ptr}, i64 {row_idx}")
+                lines.append(f"store {row_vec_type} {current_row}, {row_vec_type}* {row_ptr}")
+        else:
+            # Check if all elements are the same constant (broadcast case)
+            first_val = None
+            all_same = True
+            for arg in element_args:
+                if hasattr(arg, 'type') and arg.type in ("Int8", "Int16", "Int32", "Int64", 
+                                                          "UInt8", "UInt16", "UInt32", "UInt64",
+                                                          "Float16", "Float32", "Float64"):
+                    if hasattr(arg, 'value') and hasattr(arg.value, 'value'):
+                        val = arg.value.value
+                    elif hasattr(arg, 'value'):
+                        val = arg.value
+                    else:
+                        all_same = False
+                        break
+                    if first_val is None:
+                        first_val = val
+                    elif val != first_val:
+                        all_same = False
+                        break
+                else:
+                    all_same = False
+                    break
+            
+            if all_same and first_val is not None:
+                # Broadcast case - create one row with the value, store to all rows
+                current_row = "undef"
+                for i in range(vector_width):
+                    dst = f"{res}_bc_row_part{i}" if i < vector_width - 1 else f"{res}_bc_row"
+                    lines.append(f"{dst} = insertelement {row_vec_type} {current_row}, {scalar_type} {first_val}, i32 {i}")
+                    current_row = dst
+                for row_idx in range(row_count):
+                    row_ptr = f"{res}_row_ptr_{row_idx}"
+                    lines.append(f"{row_ptr} = getelementptr {row_vec_type}, {row_vec_type}* {data_ptr}, i64 {row_idx}")
+                    lines.append(f"store {row_vec_type} {current_row}, {row_vec_type}* {row_ptr}")
+            else:
+                # General case - flatten and store row by row
+                flat = self._simd_flatten_values(element_args, lines)
+                if len(flat) != flat_lanes:
+                    raise compile_error(
+                        f"SIMDMatrix literal requires exactly {flat_lanes} lanes, got {len(flat)}"
+                    )
+                
+                for row_idx in range(row_count):
+                    row_ptr = f"{res}_row_ptr_{row_idx}"
+                    lines.append(f"{row_ptr} = getelementptr {row_vec_type}, {row_vec_type}* {data_ptr}, i64 {row_idx}")
+                    
+                    current_row = "undef"
+                    row_start = row_idx * vector_width
+                    for i in range(vector_width):
+                        flat_idx = row_start + i
+                        if flat_idx < len(flat):
+                            lane, _ = flat[flat_idx]
+                        else:
+                            lane = f"{scalar_type} {zero_val}"
+                        dst = f"{res}_row_{row_idx}_part{i}" if i < vector_width - 1 else f"{res}_row_{row_idx}"
+                        lines.append(f"{dst} = insertelement {row_vec_type} {current_row}, {scalar_type} {lane}, i32 {i}")
+                        current_row = dst
+                    lines.append(f"store {row_vec_type} {current_row}, {row_vec_type}* {row_ptr}")
+        
+        # Build result struct: { len, cap, data_ptr } - len=cap=row_count (fixed size)
+        v0 = f"{res}_v0"
+        v1 = f"{res}_v1"
+        lines.append(f"{v0} = insertvalue {struct_type} undef, i64 {row_count}, 0")
+        lines.append(f"{v1} = insertvalue {struct_type} {v0}, i64 {row_count}, 1")
+        lines.append(f"{res} = insertvalue {struct_type} {v1}, {row_vec_type}* {data_ptr}, 2")
         return lines
 
     def _emit_simd_broadcast(self, res, rtype, instr):
@@ -5744,13 +5815,11 @@ class LLVMIRCompiler:
         return lines
 
     def _emit_simdmatrix_get(self, res, instr):
-        """Emit SIMDMatrix[row] - extract a SIMD vector row from the matrix."""
+        """Emit SIMDMatrix[row] - extract a SIMD vector row (List[SIMD] style)."""
         obj, idx = instr.args
         obj_type = obj.type
         elem_type, vector_width, row_count = simdmatrix_elem_width_rows(obj_type)
-        matrix_vec_type = self.to_llvm_type(obj.type)  # Flat matrix vector type
         row_vec_type = self.to_llvm_type(f"SIMD[{elem_type},{vector_width}]")
-        scalar_type = self.to_llvm_type(elem_type)
         lines = []
         idx64 = self._emit_idx64_lines(
             res, "smxg", idx, lines,
@@ -5805,39 +5874,27 @@ class LLVMIRCompiler:
             adj_idx = f"%{base}_adj"
             lines.append(f"{adj_idx} = add i64 {idx64}, {pos_idx}")
             idx64 = adj_idx
-        # Calculate element offset: row_index * vector_width
-        # Use i32 since vector sizes are within i32 range
-        stride_mul = f"{res}_stride"
-        lines.append(f"{stride_mul} = mul i64 {idx64}, {vector_width}")
-        # Extract the row as a SIMD vector
-        # The matrix is stored as flat vector <N x element_type>
-        # We need to extract elements [row*vector_width, row*vector_width + vector_width)
-        matrix_op = self.operand(obj, materialize=False)
-        # Extract elements one by one
-        current = "undef"
-        for i in range(vector_width):
-            off = f"{res}_off{i}"
-            lines.append(f"{off} = add i64 {stride_mul}, {i}")
-            # Truncate to i32 for extractelement/insertelement
-            off32 = f"{off}_32"
-            lines.append(f"{off32} = trunc i64 {off} to i32")
-            lane = f"{res}_lane{i}"
-            lines.append(f"{lane} = extractelement {matrix_vec_type} {matrix_op}, i32 {off32}")
-            dst = res if i == vector_width - 1 else f"{res}_part{i}"
-            lines.append(f"{dst} = insertelement {row_vec_type} {current}, {scalar_type} {lane}, i32 {i}")
-            current = dst
-        # Only emit final assignment if current is not already res
-        if current != res:
-            lines.append(f"{res} = {current}")
+        
+        # List-style access: struct is { i64 len, i64 cap, <Width x Elem>* data }
+        obj_op = self.operand(obj, materialize=False)
+        base = res.lstrip("%")
+        data_ptr = f"%{base}_data_ptr_get"
+        lines.append(f"{data_ptr} = extractvalue {self.to_llvm_type(obj_type)} {obj_op}, 2")
+        
+        # Get row pointer: data_ptr + idx64
+        row_ptr = f"{res}_row_ptr"
+        lines.append(f"{row_ptr} = getelementptr {row_vec_type}, {row_vec_type}* {data_ptr}, i64 {idx64}")
+        
+        # Load the row directly
+        lines.append(f"{res} = load {row_vec_type}, {row_vec_type}* {row_ptr}")
         return lines
 
     def _emit_simdmatrix_set(self, res, instr):
-        """Emit SIMDMatrix[row] = value - set a SIMD vector row in the matrix."""
+        """Emit SIMDMatrix[row] = value - set a SIMD vector row (List[SIMD] style)."""
         obj, idx, val = instr.args
         obj_type = obj.type
         elem_type, vector_width, row_count = simdmatrix_elem_width_rows(obj_type)
-        vec_type = self.to_llvm_type(obj.type)
-        scalar_type = self.to_llvm_type(elem_type)
+        row_vec_type = self.to_llvm_type(f"SIMD[{elem_type},{vector_width}]")
         lines = []
         idx64 = self._emit_idx64_lines(
             res, "smxs", idx, lines,
@@ -5892,27 +5949,34 @@ class LLVMIRCompiler:
             adj_idx = f"%{base}_adj"
             lines.append(f"{adj_idx} = add i64 {idx64}, {pos_idx}")
             idx64 = adj_idx
-        # Similar to simd_set: extract, insert, reconstruct
-        matrix_op = self.operand(obj, materialize=False)
+        
+        # List-style access: struct is { i64 len, i64 cap, <Width x Elem>* data }
+        obj_op = self.operand(obj, materialize=False)
+        base = res.lstrip("%")
+        data_ptr = f"%{base}_data_ptr_set"
+        lines.append(f"{data_ptr} = extractvalue {self.to_llvm_type(obj_type)} {obj_op}, 2")
+        
+        # Get row pointer: data_ptr + idx64
+        row_ptr = f"{res}_row_ptr"
+        lines.append(f"{row_ptr} = getelementptr {row_vec_type}, {row_vec_type}* {data_ptr}, i64 {idx64}")
+        
+        # Store the row directly
         val_op = self.operand(val, materialize=False)
-        current = matrix_op
-        # Calculate base flat index: row_index * vector_width
-        stride_mul = f"{res}_stride"
-        lines.append(f"{stride_mul} = mul i64 {idx64}, {vector_width}")
-        for i in range(vector_width):
-            off = f"{res}_off{i}"
-            lines.append(f"{off} = add i64 {stride_mul}, {i}")
-            # Truncate to i32 for insertelement
-            off32 = f"{off}_32"
-            lines.append(f"{off32} = trunc i64 {off} to i32")
-            lane = f"{res}_lane{i}"
-            lines.append(f"{lane} = extractelement <{vector_width} x {scalar_type}> {val_op}, i32 {i}")
-            dst = res if i == vector_width - 1 else f"{res}_part{i}"
-            lines.append(f"{dst} = insertelement {vec_type} {current}, {scalar_type} {lane}, i32 {off32}")
-            current = dst
-        # Only emit final assignment if current is not already res
-        if current != res:
-            lines.append(f"{res} = {current}")
+        lines.append(f"store {row_vec_type} {val_op}, {row_vec_type}* {row_ptr}")
+        
+        # Rebuild the matrix struct (fields unchanged)
+        struct_type = self.to_llvm_type(obj_type)
+        len_val = f"%{base}_len"
+        cap_val = f"%{base}_cap"
+        data_ptr_val = f"%{base}_data_ptr_rebuild"
+        lines.append(f"{len_val} = extractvalue {struct_type} {obj_op}, 0")
+        lines.append(f"{cap_val} = extractvalue {struct_type} {obj_op}, 1")
+        lines.append(f"{data_ptr_val} = extractvalue {struct_type} {obj_op}, 2")
+        v0 = f"%{base}_v0"
+        v1 = f"%{base}_v1"
+        lines.append(f"{v0} = insertvalue {struct_type} undef, i64 {len_val}, 0")
+        lines.append(f"{v1} = insertvalue {struct_type} {v0}, i64 {cap_val}, 1")
+        lines.append(f"{res} = insertvalue {struct_type} {v1}, {row_vec_type}* {data_ptr_val}, 2")
         return lines
 
     def _emit_wide_index_guard(self, res, tag, idx, lines, msg, ctx):
