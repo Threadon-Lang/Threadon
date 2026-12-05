@@ -257,3 +257,478 @@ def all_positive_int(xs: List[Int32]) -> Bool
             return False
         i += 1
     return True
+
+# ---------------------------------------------------------------------------
+# More Int32 list helpers
+# ---------------------------------------------------------------------------
+
+def is_empty_int(xs: List[Int32]) -> Bool
+    return len(xs) == 0
+
+def first_int(xs: List[Int32], default: Int32 = 0) -> Int32
+    if len(xs) == 0:
+        return default
+    return xs[0]
+
+def last_int(xs: List[Int32], default: Int32 = 0) -> Int32
+    if len(xs) == 0:
+        return default
+    return xs[Int32(len(xs)) - 1]
+
+# New list with `value` appended (does not mutate xs).
+def append_int(xs: List[Int32], value: Int32) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i])
+        i += 1
+    out.append(value)
+    return out
+
+# New list with `value` prepended.
+def prepend_int(xs: List[Int32], value: Int32) -> List[Int32]
+    out: List[Int32] = []
+    out.append(value)
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i])
+        i += 1
+    return out
+
+def copy_int(xs: List[Int32]) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i])
+        i += 1
+    return out
+
+# A list filled with `value` repeated `n` times.
+def fill_int(value: Int32, n: Int32) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < n:
+        out.append(value)
+        i += 1
+    return out
+
+# Range [start, end) with step (step != 0). Empty when direction mismatches.
+def range_step(start: Int32, end: Int32, step: Int32) -> List[Int32]
+    out: List[Int32] = []
+    if step == 0:
+        return out
+    i: Int32 = start
+    if step > 0:
+        while i < end:
+            out.append(i)
+            i = i + step
+        return out
+    while i > end:
+        out.append(i)
+        i = i + step
+    return out
+
+def range_from_to(start: Int32, end: Int32) -> List[Int32]
+    return range_step(start, end, 1)
+
+# Slice [start, end) by index.
+def slice_int(xs: List[Int32], start: Int32, end: Int32) -> List[Int32]
+    out: List[Int32] = []
+    lo: Int32 = start
+    hi: Int32 = end
+    if lo < 0:
+        lo = 0
+    if hi > Int32(len(xs)):
+        hi = Int32(len(xs))
+    i: Int32 = lo
+    while i < hi:
+        out.append(xs[i])
+        i += 1
+    return out
+
+def take_right_int(xs: List[Int32], n: Int32) -> List[Int32]
+    if n <= 0:
+        return []
+    if n >= Int32(len(xs)):
+        return copy_int(xs)
+    return slice_int(xs, Int32(len(xs)) - n, Int32(len(xs)))
+
+def drop_right_int(xs: List[Int32], n: Int32) -> List[Int32]
+    if n <= 0:
+        return copy_int(xs)
+    if n >= Int32(len(xs)):
+        return []
+    return slice_int(xs, 0, Int32(len(xs)) - n)
+
+# New list with value at `index` replaced.
+def set_at_int(xs: List[Int32], index: Int32, value: Int32) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if i == index:
+            out.append(value)
+        if i != index:
+            out.append(xs[i])
+        i += 1
+    return out
+
+# New list with value inserted at `index`.
+def insert_at_int(xs: List[Int32], index: Int32, value: Int32) -> List[Int32]
+    out: List[Int32] = []
+    n: Int32 = Int32(len(xs))
+    pos: Int32 = index
+    if pos < 0:
+        pos = 0
+    if pos > n:
+        pos = n
+    i: Int32 = 0
+    while i < n:
+        if i == pos:
+            out.append(value)
+        out.append(xs[i])
+        i += 1
+    if pos == n:
+        out.append(value)
+    return out
+
+# New list with the element at `index` removed.
+def remove_at_int(xs: List[Int32], index: Int32) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if i != index:
+            out.append(xs[i])
+        i += 1
+    return out
+
+# New list with the first occurrence of `value` removed.
+def remove_value_int(xs: List[Int32], value: Int32) -> List[Int32]
+    out: List[Int32] = []
+    dropped: Bool = False
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if not dropped and xs[i] == value:
+            dropped = True
+        else:
+            out.append(xs[i])
+        i += 1
+    return out
+
+# New list with elements at i and j swapped.
+def swap_int(xs: List[Int32], i: Int32, j: Int32) -> List[Int32]
+    out: List[Int32] = copy_int(xs)
+    if i < 0 or j < 0:
+        return out
+    n: Int32 = Int32(len(out))
+    if i >= n or j >= n:
+        return out
+    tmp: Int32 = out[i]
+    out[i] = out[j]
+    out[j] = tmp
+    return out
+
+def equals_int(a: List[Int32], b: List[Int32]) -> Bool
+    if len(a) != len(b):
+        return False
+    i: Int32 = 0
+    while i < Int32(len(a)):
+        if a[i] != b[i]:
+            return False
+        i += 1
+    return True
+
+def starts_with_int(xs: List[Int32], prefix: List[Int32]) -> Bool
+    if len(prefix) > len(xs):
+        return False
+    i: Int32 = 0
+    while i < Int32(len(prefix)):
+        if xs[i] != prefix[i]:
+            return False
+        i += 1
+    return True
+
+def ends_with_int(xs: List[Int32], suffix: List[Int32]) -> Bool
+    if len(suffix) > len(xs):
+        return False
+    off: Int32 = Int32(len(xs)) - Int32(len(suffix))
+    i: Int32 = 0
+    while i < Int32(len(suffix)):
+        if xs[off + i] != suffix[i]:
+            return False
+        i += 1
+    return True
+
+def count_positive_int(xs: List[Int32]) -> Int32
+    n: Int32 = 0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if xs[i] > 0:
+            n += 1
+        i += 1
+    return n
+
+def count_negative_int(xs: List[Int32]) -> Int32
+    n: Int32 = 0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if xs[i] < 0:
+            n += 1
+        i += 1
+    return n
+
+def sum_abs_int(xs: List[Int32]) -> Int64
+    total: Int64 = 0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Int32 = xs[i]
+        if v < 0:
+            v = -v
+        total = total + Int64(v)
+        i += 1
+    return total
+
+def any_positive_int(xs: List[Int32]) -> Bool
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if xs[i] > 0:
+            return True
+        i += 1
+    return False
+
+def all_nonzero_int(xs: List[Int32]) -> Bool
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if xs[i] == 0:
+            return False
+        i += 1
+    return True
+
+# Map: add a constant to every element.
+def map_add_int(xs: List[Int32], k: Int32) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i] + k)
+        i += 1
+    return out
+
+# Map: multiply every element by a constant.
+def map_mul_int(xs: List[Int32], k: Int32) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i] * k)
+        i += 1
+    return out
+
+# Map: absolute value of every element.
+def map_abs_int(xs: List[Int32]) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Int32 = xs[i]
+        if v < 0:
+            v = -v
+        out.append(v)
+        i += 1
+    return out
+
+# Map: clamp every element.
+def map_clamp_int(xs: List[Int32], lo: Int32, hi: Int32) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Int32 = xs[i]
+        if v < lo:
+            v = lo
+        if v > hi:
+            v = hi
+        out.append(v)
+        i += 1
+    return out
+
+def filter_positive_int(xs: List[Int32]) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if xs[i] > 0:
+            out.append(xs[i])
+        i += 1
+    return out
+
+def filter_even_int(xs: List[Int32]) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if xs[i] % 2 == 0:
+            out.append(xs[i])
+        i += 1
+    return out
+
+def filter_odd_int(xs: List[Int32]) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if xs[i] % 2 != 0:
+            out.append(xs[i])
+        i += 1
+    return out
+
+# Descending sort.
+def sort_desc_int(xs: List[Int32]) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        value: Int32 = xs[i]
+        pos: Int32 = Int32(len(out)) - 1
+        while pos >= 0:
+            if out[pos] >= value:
+                break
+            pos -= 1
+        out.insert(pos + 1, value)
+        i += 1
+    return out
+
+# Dot product (Int64 accumulator).
+def dot_int(a: List[Int32], b: List[Int32]) -> Int64
+    total: Int64 = 0
+    n: Int32 = Int32(len(a))
+    if Int32(len(b)) < n:
+        n = Int32(len(b))
+    i: Int32 = 0
+    while i < n:
+        total = total + Int64(a[i]) * Int64(b[i])
+        i += 1
+    return total
+
+# ---------------------------------------------------------------------------
+# More String list helpers
+# ---------------------------------------------------------------------------
+
+def is_empty_str(xs: List[String]) -> Bool
+    return len(xs) == 0
+
+def first_str(xs: List[String], default: String = "") -> String
+    if len(xs) == 0:
+        return default
+    return xs[0]
+
+def last_str(xs: List[String], default: String = "") -> String
+    if len(xs) == 0:
+        return default
+    return xs[Int32(len(xs)) - 1]
+
+def append_str(xs: List[String], value: String) -> List[String]
+    out: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i])
+        i += 1
+    out.append(value)
+    return out
+
+def extend_str(xs: List[String], more: List[String]) -> List[String]
+    out: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i])
+        i += 1
+    i = 0
+    while i < Int32(len(more)):
+        out.append(more[i])
+        i += 1
+    return out
+
+def copy_str(xs: List[String]) -> List[String]
+    out: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i])
+        i += 1
+    return out
+
+def join_str(xs: List[String], sep: String) -> String
+    out: String = ""
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if i > 0:
+            out = out + sep
+        out = out + xs[i]
+        i += 1
+    return out
+
+def unique_str(xs: List[String]) -> List[String]
+    out: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if not contains_str(out, xs[i]):
+            out.append(xs[i])
+        i += 1
+    return out
+
+def equals_str(a: List[String], b: List[String]) -> Bool
+    if len(a) != len(b):
+        return False
+    i: Int32 = 0
+    while i < Int32(len(a)):
+        if a[i] != b[i]:
+            return False
+        i += 1
+    return True
+
+def slice_str(xs: List[String], start: Int32, end: Int32) -> List[String]
+    out: List[String] = []
+    lo: Int32 = start
+    hi: Int32 = end
+    if lo < 0:
+        lo = 0
+    if hi > Int32(len(xs)):
+        hi = Int32(len(xs))
+    i: Int32 = lo
+    while i < hi:
+        out.append(xs[i])
+        i += 1
+    return out
+
+def take_str(xs: List[String], n: Int32) -> List[String]
+    return slice_str(xs, 0, n)
+
+def drop_str(xs: List[String], n: Int32) -> List[String]
+    if n < 0:
+        return copy_str(xs)
+    return slice_str(xs, n, Int32(len(xs)))
+
+def remove_at_str(xs: List[String], index: Int32) -> List[String]
+    out: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if i != index:
+            out.append(xs[i])
+        i += 1
+    return out
+
+def set_at_str(xs: List[String], index: Int32, value: String) -> List[String]
+    out: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        if i == index:
+            out.append(value)
+        if i != index:
+            out.append(xs[i])
+        i += 1
+    return out
+
+# Descending lexicographic sort.
+def sort_desc_str(xs: List[String]) -> List[String]
+    out: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        value: String = xs[i]
+        pos: Int32 = Int32(len(out)) - 1
+        while pos >= 0:
+            if out[pos] >= value:
+                break
+            pos -= 1
+        out.insert(pos + 1, value)
+        i += 1
+    return out

@@ -6,40 +6,61 @@ Pure-Threadon math helpers. No external libraries are needed.
 import math
 
 def main() -> Int32
-    print(math.pow_int(2, 10))     # 1024
-    print(math.gcd(48, 18))        # 6
-    print(math.sqrt_f(81.0))       # 9.000000
+    print(math.pow_int(2, 10))        # 1024
+    print(math.gcd(48, 18))           # 6
+    print(math.sqrt_f(81.0))          # 9.000000
+    print(math.sin_f(math.pi() / 2.0)) # 1.000000
     return 0
 ```
 
-`import math`, `from math import gcd, is_prime`, or `lazyimport math` all work.
+`import math`, `from math import gcd, sin_f`, or `lazyimport math` all work.
 
-## Integer functions
+Threadon has no overloading, so integer and float variants have different names (`*_int` / `*_i64` / `*_f`).
 
-| Function | Result |
-| --- | --- |
-| `iabs(n)` | absolute value of `n` |
-| `pow_int(base, exp)` | `base ** exp` by repeated squaring; a negative exponent gives `0` |
-| `factorial(n)` | `n!` as an `Int64` (`1` when `n < 2`) |
-| `gcd(a, b)` | greatest common divisor, always non-negative |
-| `lcm(a, b)` | least common multiple as an `Int64` |
-| `sign(n)` | `-1`, `0`, or `1` |
-| `is_prime(n)` | trial-division primality test |
-| `integer_sqrt(n)` | floor of the integer square root |
+## Constants
 
-## Float64 functions
+`pi()`, `tau()`, `half_pi()`, `quarter_pi()`, `e()`, `phi()`, `sqrt2()`, `ln2()`, `ln10()`
 
-| Function | Result |
-| --- | --- |
-| `trunc_f(x)` | truncate towards zero |
-| `floor_f(x)` / `ceil_f(x)` / `round_f(x)` | floor, ceiling, round-half-up (returns `Int64`) |
-| `sqrt_f(x)` | square root by Newton's method (`0.0` for `x <= 0`) |
-| `hypot_f(a, b)` | hypotenuse of a right triangle |
-| `pi()` / `e()` | mathematical constants |
-| `to_radians(d)` / `to_degrees(r)` | angle conversion |
-| `clamp_f(x, lo, hi)` | restrict `x` to a range |
-| `lerp_f(a, b, t)` | linear interpolation, with `t` clamped to `[0, 1]` |
+## Integer (Int32)
 
-Threadon has no overloading, so integer and float variants have different names.
+- Basics: `abs`/`iabs`, `min_int`, `max_int`, `clamp_int`, `sign`, `is_even`, `is_odd`, `mod_positive`
+- Powers/number theory: `pow_int`, `factorial`, `gcd`, `lcm`, `is_coprime`, `is_prime`, `integer_sqrt`, `floor_log2`, `is_power_of_two`, `next_power_of_two`, `fib`, `is_square`, `divisor_count`
+- Sums/steps: `sum_to`, `sum_squares_to`, `digit_count`, `floor_to_step`, `ceil_to_step`
+
+## Integer (Int64)
+
+`abs_i64`, `min_i64`, `max_i64`, `clamp_i64`, `sign_i64`
+
+## Float64 basics
+
+`abs_f`, `min_f`, `max_f`, `clamp_f`, `sign_f`, `copysign_f`, `square_f`, `cube_f`, `trunc_f`, `floor_f`, `ceil_f`, `round_f`, `fract_f`, `mod_f`, `wrap_f`, `avg_f`, `distance_f`, `approx_eq_f`
+
+## Interpolation / curves
+
+`lerp_f`, `lerp_unclamped_f`, `inverse_lerp_f`, `remap_f`, `step_f`, `smoothstep_f`, `smootherstep_f`,
+`ease_in_quad_f`, `ease_out_quad_f`, `ease_in_out_quad_f`, `ease_in_cubic_f`, `ease_out_cubic_f`, `ease_in_out_cubic_f`
+
+## Powers / roots
+
+`sqrt_f`, `cbrt_f`, `pow_f` (integer exponent), `pow_ff` (real exponent, positive base), `hypot_f`, `hypot3_f`
+
+## Exponential / logarithm
+
+`exp_f`, `ln_f`, `log2_f`, `log10_f`, `log_base_f`
+
+## Trigonometry
+
+`sin_f`, `cos_f`, `tan_f`, `asin_f`, `acos_f`, `atan_f`, `atan2_f`,
+`to_radians`/`deg_to_rad`, `to_degrees`/`rad_to_deg`,
+`normalize_angle_rad`, `normalize_angle_deg`, `angle_diff_rad`, `lerp_angle_rad_f`
+
+## Hyperbolic
+
+`sinh_f`, `cosh_f`, `tanh_f`
+
+## Geometry scalars
+
+`circle_area_f`, `circle_circumference_f`, `sphere_volume_f`, `sphere_surface_f`,
+`distance2_f`, `distance3_f`, `dot2_f`, `in_range_f`
 
 Tests: `python3 -m threadon --run-tests compiler/stdlib/math/test.th`.

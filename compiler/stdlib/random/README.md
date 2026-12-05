@@ -1,14 +1,12 @@
 # random
 
-A deterministic pseudo-random generator in pure Threadon. It uses a linear
-congruential generator with a 31-bit state:
+A deterministic pseudo-random generator in pure Threadon. It uses a 31-bit linear congruential generator:
 
 ```
 state = (state * 1103515245 + 12345) mod 2**31
 ```
 
-The same seed always produces the same stream. It is **not** cryptographically
-secure, and no entropy is read from the operating system.
+The same seed always produces the same stream. It is **not** cryptographically secure.
 
 ```threadon
 import random
@@ -20,17 +18,26 @@ def main() -> Int32
     return 0
 ```
 
-| Function | Result |
-| --- | --- |
-| `seed(value)` | reset the generator state (same value &rarr; same stream) |
-| `next_int()` | next `Int64` in `[0, 2**31)` |
-| `randint(lo, hi)` | inclusive `Int32` range (bounds are swapped if reversed) |
-| `rand_float()` | `Float64` in `[0, 1)` |
-| `chance(percent)` | `Bool`, true with the given percentage probability |
-| `choice_int(xs)` | one element of a `List[Int32]`, or `0` for an empty list |
-| `shuffle_int(xs)` | Fisher-Yates shuffle of a **copy** of the list |
-| `dice(sides)` | inclusive roll from `1` to `sides` |
+## Core
 
-The state is module-level, so every importer shares the same stream.
+`seed(value)`, `next_int()`, `randint(lo, hi)`, `rand_float()`, `chance(percent)`
+
+## Int32 helpers
+
+`rand_bool()`, `one_in(n)`, `randrange(n)`, `rand_sign()`, `rand_byte()`, `dice(sides)`, `roll_sum(count, sides)`, `randint_list(count, lo, hi)`
+
+## Float helpers
+
+`uniform(lo, hi)`, `rand_range_float(lo, hi)`
+
+## Choices & shuffling
+
+`choice_int(xs)`, `shuffle_int(xs)`, `choice_str(xs)`, `shuffle_str(xs)`, `sample_int(xs, k)`, `sample_str(xs, k)`
+
+## Strings & text
+
+`rand_hex(n)`, `rand_alnum(n)`, `choice_char(s)`, `shuffle_string(s)`, `random_string(alphabet, n)`
+
+The state is module-level, so all importers share one stream. Default seed is 42.
 
 Tests: `python3 -m threadon --run-tests compiler/stdlib/random/test.th`.

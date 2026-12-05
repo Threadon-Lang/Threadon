@@ -94,3 +94,478 @@ def variance_float(xs: List[Float64]) -> Float64
 
 def stddev_float(xs: List[Float64]) -> Float64
     return sqrt_f(variance_float(xs))
+
+# ---------------------------------------------------------------------------
+# More Int32 statistics
+# ---------------------------------------------------------------------------
+
+from lists import sum_int as lists_sum_int, min_int as lists_min_int, max_int as lists_max_int
+
+def sum_int(xs: List[Int32]) -> Int64
+    return lists_sum_int(xs)
+
+def min_int(xs: List[Int32]) -> Int32
+    return lists_min_int(xs)
+
+def max_int(xs: List[Int32]) -> Int32
+    return lists_max_int(xs)
+
+# Mode: most frequent value (first one on ties), or 0 for empty.
+def mode_int(xs: List[Int32]) -> Int32
+    if len(xs) == 0:
+        return 0
+    ordered: List[Int32] = sort_int(xs)
+    best_val: Int32 = ordered[0]
+    best_count: Int32 = 1
+    curr_val: Int32 = ordered[0]
+    curr_count: Int32 = 1
+    i: Int32 = 1
+    while i < Int32(len(ordered)):
+        if ordered[i] == curr_val:
+            curr_count += 1
+        else:
+            if curr_count > best_count:
+                best_count = curr_count
+                best_val = curr_val
+            curr_val = ordered[i]
+            curr_count = 1
+        i += 1
+    if curr_count > best_count:
+        best_val = curr_val
+    return best_val
+
+# Quantile: value at fraction q in [0,1] (linear interpolation between neighbors).
+def quantile_int(xs: List[Int32], q: Float64) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    if q <= 0.0:
+        return Float64(min_int(xs))
+    if q >= 1.0:
+        return Float64(max_int(xs))
+    ordered: List[Int32] = sort_int(xs)
+    n: Float64 = Float64(len(ordered))
+    pos: Float64 = q * (n - 1.0)
+    lo_idx: Int32 = Int32(pos)
+    hi_idx: Int32 = lo_idx + 1
+    if hi_idx >= Int32(len(ordered)):
+        return Float64(ordered[lo_idx])
+    lo: Float64 = Float64(ordered[lo_idx])
+    hi: Float64 = Float64(ordered[hi_idx])
+    frac: Float64 = pos - Float64(lo_idx)
+    return lo + frac * (hi - lo)
+
+def percentile_int(xs: List[Int32], p: Float64) -> Float64
+    return quantile_int(xs, p / 100.0)
+
+# Interquartile range (Q3 - Q1).
+def iqr_int(xs: List[Int32]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    q1: Float64 = quantile_int(xs, 0.25)
+    q3: Float64 = quantile_int(xs, 0.75)
+    return q3 - q1
+
+# Median absolute deviation from the median.
+def mad_int(xs: List[Int32]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    med: Float64 = median_int(xs)
+    devs: List[Float64] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        d: Float64 = Float64(xs[i]) - med
+        if d < 0.0:
+            d = -d
+        devs.append(d)
+        i += 1
+    # inline median_float for devs
+    if len(devs) == 0:
+        return 0.0
+    # sort devs
+    ordered: List[Float64] = []
+    j: Int32 = 0
+    while j < Int32(len(devs)):
+        ordered.append(devs[j])
+        j += 1
+    j = 1
+    while j < Int32(len(ordered)):
+        key: Float64 = ordered[j]
+        k: Int32 = j - 1
+        while k >= 0 and ordered[k] > key:
+            ordered[k + 1] = ordered[k]
+            k -= 1
+        ordered[k + 1] = key
+        j += 1
+    n: Int64 = len(ordered)
+    mid: Int64 = n // 2
+    if n % 2 == 1:
+        return ordered[Int32(mid)]
+    return (ordered[Int32(mid - 1)] + ordered[Int32(mid)]) / 2.0
+
+# Sum of squares.
+def sum_sq_int(xs: List[Int32]) -> Float64
+    total: Float64 = 0.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Float64 = Float64(xs[i])
+        total = total + v * v
+        i += 1
+    return total
+
+# Skewness (Fisher-Pearson standardized moment, population).
+def skewness_int(xs: List[Int32]) -> Float64
+    if len(xs) < 3:
+        return 0.0
+    m: Float64 = mean_int(xs)
+    n: Float64 = Float64(len(xs))
+    m2: Float64 = 0.0
+    m3: Float64 = 0.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        d: Float64 = Float64(xs[i]) - m
+        m2 = m2 + d * d
+        m3 = m3 + d * d * d
+        i += 1
+    if m2 == 0.0:
+        return 0.0
+    return (m3 / n) / (m2 / n) ** 1.5
+
+# Excess kurtosis (population).
+def kurtosis_int(xs: List[Int32]) -> Float64
+    if len(xs) < 4:
+        return 0.0
+    m: Float64 = mean_int(xs)
+    n: Float64 = Float64(len(xs))
+    m2: Float64 = 0.0
+    m4: Float64 = 0.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        d: Float64 = Float64(xs[i]) - m
+        d2: Float64 = d * d
+        m2 = m2 + d2
+        m4 = m4 + d2 * d2
+        i += 1
+    if m2 == 0.0:
+        return 0.0
+    return (m4 / n) / ((m2 / n) ** 2.0) - 3.0
+
+# Covariance and correlation (population).
+def cov_int(xs: List[Int32], ys: List[Int32]) -> Float64
+    n: Int32 = Int32(len(xs))
+    if n == 0 or Int32(len(ys)) != n:
+        return 0.0
+    mx: Float64 = mean_int(xs)
+    my: Float64 = mean_int(ys)
+    total: Float64 = 0.0
+    i: Int32 = 0
+    while i < n:
+        total = total + (Float64(xs[i]) - mx) * (Float64(ys[i]) - my)
+        i += 1
+    return total / Float64(n)
+
+def corr_int(xs: List[Int32], ys: List[Int32]) -> Float64
+    vx: Float64 = variance_int(xs)
+    vy: Float64 = variance_int(ys)
+    if vx == 0.0 or vy == 0.0:
+        return 0.0
+    c: Float64 = cov_int(xs, ys)
+    return c / (vx ** 0.5 * vy ** 0.5)
+
+# Geometric mean (requires positive values; returns 0 if any <= 0).
+def geometric_mean_int(xs: List[Int32]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    prod: Float64 = 1.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Int32 = xs[i]
+        if v <= 0:
+            return 0.0
+        prod = prod * Float64(v)
+        i += 1
+    return prod ** (1.0 / Float64(len(xs)))
+
+# Harmonic mean (requires positive values).
+def harmonic_mean_int(xs: List[Int32]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    inv_sum: Float64 = 0.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Int32 = xs[i]
+        if v <= 0:
+            return 0.0
+        inv_sum = inv_sum + 1.0 / Float64(v)
+        i += 1
+    return Float64(len(xs)) / inv_sum
+
+
+# ---------------------------------------------------------------------------
+# More Float64 statistics
+# ---------------------------------------------------------------------------
+
+from lists import sort_str as dummy  # just to have lists imported; we need sort for Float64
+
+def sort_float(xs: List[Float64]) -> List[Float64]
+    out: List[Float64] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i])
+        i += 1
+    # insertion sort
+    i = 1
+    while i < Int32(len(out)):
+        key: Float64 = out[i]
+        j: Int32 = i - 1
+        while j >= 0 and out[j] > key:
+            out[j + 1] = out[j]
+            j -= 1
+        out[j + 1] = key
+        i += 1
+    return out
+
+def median_float(xs: List[Float64]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    ordered: List[Float64] = sort_float(xs)
+    n: Int64 = len(ordered)
+    mid: Int64 = n // 2
+    if n % 2 == 1:
+        return ordered[Int32(mid)]
+    return (ordered[Int32(mid - 1)] + ordered[Int32(mid)]) / 2.0
+
+def range_float(xs: List[Float64]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    return max_float(xs) - min_float(xs)
+
+def mode_float(xs: List[Float64]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    ordered: List[Float64] = sort_float(xs)
+    best_val: Float64 = ordered[0]
+    best_count: Int32 = 1
+    curr_val: Float64 = ordered[0]
+    curr_count: Int32 = 1
+    i: Int32 = 1
+    while i < Int32(len(ordered)):
+        if ordered[i] == curr_val:
+            curr_count += 1
+        else:
+            if curr_count > best_count:
+                best_count = curr_count
+                best_val = curr_val
+            curr_val = ordered[i]
+            curr_count = 1
+        i += 1
+    if curr_count > best_count:
+        best_val = curr_val
+    return best_val
+
+def quantile_float(xs: List[Float64], q: Float64) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    if q <= 0.0:
+        return min_float(xs)
+    if q >= 1.0:
+        return max_float(xs)
+    ordered: List[Float64] = sort_float(xs)
+    n: Float64 = Float64(len(ordered))
+    pos: Float64 = q * (n - 1.0)
+    lo_idx: Int32 = Int32(pos)
+    hi_idx: Int32 = lo_idx + 1
+    if hi_idx >= Int32(len(ordered)):
+        return ordered[lo_idx]
+    lo: Float64 = ordered[lo_idx]
+    hi: Float64 = ordered[hi_idx]
+    frac: Float64 = pos - Float64(lo_idx)
+    return lo + frac * (hi - lo)
+
+def percentile_float(xs: List[Float64], p: Float64) -> Float64
+    return quantile_float(xs, p / 100.0)
+
+def iqr_float(xs: List[Float64]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    q1: Float64 = quantile_float(xs, 0.25)
+    q3: Float64 = quantile_float(xs, 0.75)
+    return q3 - q1
+
+def mad_float(xs: List[Float64]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    med: Float64 = median_float(xs)
+    devs: List[Float64] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        d: Float64 = xs[i] - med
+        if d < 0.0:
+            d = -d
+        devs.append(d)
+        i += 1
+    return median_float(devs)
+
+def sum_sq_float(xs: List[Float64]) -> Float64
+    total: Float64 = 0.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Float64 = xs[i]
+        total = total + v * v
+        i += 1
+    return total
+
+def skewness_float(xs: List[Float64]) -> Float64
+    if len(xs) < 3:
+        return 0.0
+    m: Float64 = mean_float(xs)
+    n: Float64 = Float64(len(xs))
+    m2: Float64 = 0.0
+    m3: Float64 = 0.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        d: Float64 = xs[i] - m
+        m2 = m2 + d * d
+        m3 = m3 + d * d * d
+        i += 1
+    if m2 == 0.0:
+        return 0.0
+    return (m3 / n) / (m2 / n) ** 1.5
+
+def kurtosis_float(xs: List[Float64]) -> Float64
+    if len(xs) < 4:
+        return 0.0
+    m: Float64 = mean_float(xs)
+    n: Float64 = Float64(len(xs))
+    m2: Float64 = 0.0
+    m4: Float64 = 0.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        d: Float64 = xs[i] - m
+        d2: Float64 = d * d
+        m2 = m2 + d2
+        m4 = m4 + d2 * d2
+        i += 1
+    if m2 == 0.0:
+        return 0.0
+    return (m4 / n) / ((m2 / n) ** 2.0) - 3.0
+
+def cov_float(xs: List[Float64], ys: List[Float64]) -> Float64
+    n: Int32 = Int32(len(xs))
+    if n == 0 or Int32(len(ys)) != n:
+        return 0.0
+    mx: Float64 = mean_float(xs)
+    my: Float64 = mean_float(ys)
+    total: Float64 = 0.0
+    i: Int32 = 0
+    while i < n:
+        total = total + (xs[i] - mx) * (ys[i] - my)
+        i += 1
+    return total / Float64(n)
+
+def corr_float(xs: List[Float64], ys: List[Float64]) -> Float64
+    vx: Float64 = variance_float(xs)
+    vy: Float64 = variance_float(ys)
+    if vx == 0.0 or vy == 0.0:
+        return 0.0
+    c: Float64 = cov_float(xs, ys)
+    return c / (vx ** 0.5 * vy ** 0.5)
+
+# Sample variance / stddev (N-1 denominator).
+def sample_variance_float(xs: List[Float64]) -> Float64
+    n: Int32 = Int32(len(xs))
+    if n < 2:
+        return 0.0
+    m: Float64 = mean_float(xs)
+    total: Float64 = 0.0
+    i: Int32 = 0
+    while i < n:
+        d: Float64 = xs[i] - m
+        total = total + d * d
+        i += 1
+    return total / Float64(n - 1)
+
+def sample_stddev_float(xs: List[Float64]) -> Float64
+    return sqrt_f(sample_variance_float(xs))
+
+def sample_variance_int(xs: List[Int32]) -> Float64
+    n: Int32 = Int32(len(xs))
+    if n < 2:
+        return 0.0
+    m: Float64 = mean_int(xs)
+    total: Float64 = 0.0
+    i: Int32 = 0
+    while i < n:
+        d: Float64 = Float64(xs[i]) - m
+        total = total + d * d
+        i += 1
+    return total / Float64(n - 1)
+
+def sample_stddev_int(xs: List[Int32]) -> Float64
+    return sqrt_f(sample_variance_int(xs))
+
+# Geometric mean (positive only).
+def geometric_mean_float(xs: List[Float64]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    prod: Float64 = 1.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Float64 = xs[i]
+        if v <= 0.0:
+            return 0.0
+        prod = prod * v
+        i += 1
+    return prod ** (1.0 / Float64(len(xs)))
+
+# Harmonic mean (positive only).
+def harmonic_mean_float(xs: List[Float64]) -> Float64
+    if len(xs) == 0:
+        return 0.0
+    inv_sum: Float64 = 0.0
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        v: Float64 = xs[i]
+        if v <= 0.0:
+            return 0.0
+        inv_sum = inv_sum + 1.0 / v
+        i += 1
+    return Float64(len(xs)) / inv_sum
+
+# Z-scores: normalized (x - mean) / stddev. Empty -> empty list.
+def zscore_float(xs: List[Float64]) -> List[Float64]
+    out: List[Float64] = []
+    n: Int32 = Int32(len(xs))
+    if n == 0:
+        return out
+    m: Float64 = mean_float(xs)
+    s: Float64 = stddev_float(xs)
+    if s == 0.0:
+        i: Int32 = 0
+        while i < n:
+            out.append(0.0)
+            i += 1
+        return out
+    i: Int32 = 0
+    while i < n:
+        out.append((xs[i] - m) / s)
+        i += 1
+    return out
+
+def zscore_int(xs: List[Int32]) -> List[Float64]
+    out: List[Float64] = []
+    n: Int32 = Int32(len(xs))
+    if n == 0:
+        return out
+    m: Float64 = mean_int(xs)
+    s: Float64 = stddev_int(xs)
+    if s == 0.0:
+        i: Int32 = 0
+        while i < n:
+            out.append(0.0)
+            i += 1
+        return out
+    i: Int32 = 0
+    while i < n:
+        out.append((Float64(xs[i]) - m) / s)
+        i += 1
+    return out

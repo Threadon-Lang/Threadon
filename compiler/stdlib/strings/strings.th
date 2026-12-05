@@ -355,3 +355,419 @@ def word_count(s: String) -> Int32
                 in_word = True
         i += 1
     return count
+
+# ============================================================================
+# MORE HELPERS
+# ============================================================================
+
+def is_empty(s: String) -> Bool
+    return len(s) == 0
+
+def is_blank(s: String) -> Bool
+    i: Int64 = 0
+    while i < len(s):
+        if not is_space(s[i:i + 1]):
+            return False
+        i += 1
+    return True
+
+# First character, or empty string.
+def head(s: String) -> String
+    if len(s) == 0:
+        return ""
+    return s[:1]
+
+# Last character, or empty string.
+def tail_char(s: String) -> String
+    if len(s) == 0:
+        return ""
+    return s[len(s) - 1:]
+
+# Everything except the first character.
+def tail(s: String) -> String
+    if len(s) == 0:
+        return ""
+    return s[1:]
+
+# Everything except the last character.
+def init(s: String) -> String
+    if len(s) == 0:
+        return ""
+    return s[:len(s) - 1]
+
+def take(s: String, n: Int32) -> String
+    if n <= 0:
+        return ""
+    if Int64(n) >= len(s):
+        return s
+    return s[:Int64(n)]
+
+def take_right(s: String, n: Int32) -> String
+    if n <= 0:
+        return ""
+    if Int64(n) >= len(s):
+        return s
+    return s[len(s) - Int64(n):]
+
+def drop(s: String, n: Int32) -> String
+    if n <= 0:
+        return s
+    if Int64(n) >= len(s):
+        return ""
+    return s[Int64(n):]
+
+def drop_right(s: String, n: Int32) -> String
+    if n <= 0:
+        return s
+    if Int64(n) >= len(s):
+        return ""
+    return s[:len(s) - Int64(n)]
+
+# Capitalize first character, lowercase the rest.
+def capitalize(s: String) -> String
+    if len(s) == 0:
+        return ""
+    return upper_char(s[:1]) + lower(s[1:])
+
+# Remove one trailing newline (\n or \r\n).
+def chomp(s: String) -> String
+    out: String = remove_suffix(s, "\n")
+    out = remove_suffix(out, chr(13))
+    return out
+
+# Remove all trailing \n and \r characters.
+def chomp_all(s: String) -> String
+    end: Int64 = len(s)
+    while end > 0:
+        c: String = s[end - 1:end]
+        if c == "\n" or c == chr(13):
+            end -= 1
+        else:
+            break
+    return s[:end]
+
+def ensure_prefix(s: String, prefix: String) -> String
+    if starts_with(s, prefix):
+        return s
+    return prefix + s
+
+def ensure_suffix(s: String, suffix: String) -> String
+    if ends_with(s, suffix):
+        return s
+    return s + suffix
+
+# Index of `needle` starting at byte offset `from_index`, or -1.
+def index_of_from(s: String, needle: String, from_index: Int32) -> Int32
+    nl: Int64 = len(needle)
+    sl: Int64 = len(s)
+    start: Int64 = Int64(from_index)
+    if start < 0:
+        start = 0
+    if nl == 0:
+        if start > sl:
+            return Int32(sl)
+        return Int32(start)
+    i: Int64 = start
+    while i + nl <= sl:
+        if s[i:i + nl] == needle:
+            return Int32(i)
+        i += 1
+    return -1
+
+def contains_from(s: String, needle: String, from_index: Int32) -> Bool
+    return index_of_from(s, needle, from_index) >= 0
+
+# Replace only the first occurrence of `old`.
+def replace_first(s: String, old: String, new: String) -> String
+    ol: Int64 = len(old)
+    if ol == 0:
+        return s
+    i: Int64 = 0
+    while i + ol <= len(s):
+        if s[i:i + ol] == old:
+            return s[:i] + new + s[i + ol:]
+        i += 1
+    return s
+
+# Replace only the last occurrence of `old`.
+def replace_last(s: String, old: String, new: String) -> String
+    ol: Int64 = len(old)
+    if ol == 0:
+        return s
+    i: Int64 = len(s) - ol
+    while i >= 0:
+        if s[i:i + ol] == old:
+            return s[:i] + new + s[i + ol:]
+        i -= 1
+    return s
+
+# Replace at most `limit` non-overlapping occurrences.
+def replace_n(s: String, old: String, new: String, limit: Int32) -> String
+    if limit <= 0:
+        return s
+    ol: Int64 = len(old)
+    if ol == 0:
+        return s
+    out: String = ""
+    pos: Int64 = 0
+    remaining: Int32 = limit
+    while pos + ol <= len(s):
+        if s[pos:pos + ol] == old and remaining > 0:
+            out = out + new
+            pos += ol
+            remaining -= 1
+        else:
+            out = out + s[pos:pos + 1]
+            pos += 1
+    return out + s[pos:]
+
+def center(s: String, width: Int32, pad: String) -> String
+    if Int32(len(s)) >= width:
+        return s
+    unit: String = " "
+    if len(pad) > 0:
+        unit = pad[:1]
+    total: Int32 = width - Int32(len(s))
+    left: Int32 = total // 2
+    right: Int32 = total - left
+    return repeat(unit, left) + s + repeat(unit, right)
+
+def zfill(s: String, width: Int32) -> String
+    if Int32(len(s)) >= width:
+        return s
+    sign: String = ""
+    rest: String = s
+    if len(s) > 0:
+        first: String = s[:1]
+        if first == "-" or first == "+":
+            sign = first
+            rest = s[1:]
+    needed: Int32 = width - Int32(len(s))
+    return sign + repeat("0", needed) + rest
+
+# Split a string into one-character strings.
+def chars(s: String) -> List[String]
+    out: List[String] = []
+    i: Int64 = 0
+    while i < len(s):
+        out.append(s[i:i + 1])
+        i += 1
+    return out
+
+# Split on whitespace runs.
+def words(s: String) -> List[String]
+    out: List[String] = []
+    start: Int64 = -1
+    i: Int64 = 0
+    while i < len(s):
+        sp: Bool = is_space(s[i:i + 1])
+        if sp and start >= 0:
+            out.append(s[start:i])
+            start = -1
+        if not sp and start < 0:
+            start = i
+        i += 1
+    if start >= 0:
+        out.append(s[start:])
+    return out
+
+def unwords(parts: List[String]) -> String
+    return join(parts, " ")
+
+def unlines(parts: List[String]) -> String
+    out: String = ""
+    i: Int32 = 0
+    while i < Int32(len(parts)):
+        out = out + parts[i] + "\n"
+        i += 1
+    return out
+
+# Longest common prefix of two strings.
+def common_prefix(a: String, b: String) -> String
+    limit: Int64 = len(a)
+    if len(b) < limit:
+        limit = len(b)
+    i: Int64 = 0
+    while i < limit:
+        if a[i:i + 1] != b[i:i + 1]:
+            return a[:i]
+        i += 1
+    return a[:limit]
+
+# Longest common suffix of two strings.
+def common_suffix(a: String, b: String) -> String
+    la: Int64 = len(a)
+    lb: Int64 = len(b)
+    i: Int64 = 0
+    while i < la and i < lb:
+        if a[la - i - 1:la - i] != b[lb - i - 1:lb - i]:
+            return a[la - i:]
+        i += 1
+    return a[la - i:]
+
+def equals_ignore_case(a: String, b: String) -> Bool
+    return lower(a) == lower(b)
+
+def starts_with_ignore_case(s: String, prefix: String) -> Bool
+    if len(prefix) > len(s):
+        return False
+    return lower(s[:len(prefix)]) == lower(prefix)
+
+def ends_with_ignore_case(s: String, suffix: String) -> Bool
+    if len(suffix) > len(s):
+        return False
+    return lower(s[len(s) - len(suffix):]) == lower(suffix)
+
+def is_hex(s: String) -> Bool
+    if len(s) == 0:
+        return False
+    i: Int64 = 0
+    while i < len(s):
+        c: String = lower_char(s[i:i + 1])
+        digit: Bool = c >= "0" and c <= "9"
+        hex_letter: Bool = c >= "a" and c <= "f"
+        if not digit and not hex_letter:
+            return False
+        i += 1
+    return True
+
+def is_printable_ascii(s: String) -> Bool
+    if len(s) == 0:
+        return False
+    i: Int64 = 0
+    while i < len(s):
+        n: Int32 = ord(s[i:i + 1])
+        if n < 32 or n > 126:
+            return False
+        i += 1
+    return True
+
+# Remove matching char from the left.
+def strip_left_char(s: String, ch: String) -> String
+    unit: String = head(ch)
+    if len(unit) == 0:
+        return s
+    start: Int64 = 0
+    while start < len(s):
+        if s[start:start + 1] != unit:
+            break
+        start += 1
+    return s[start:]
+
+# Remove matching char from the right.
+def strip_right_char(s: String, ch: String) -> String
+    unit: String = head(ch)
+    if len(unit) == 0:
+        return s
+    end: Int64 = len(s)
+    while end > 0:
+        if s[end - 1:end] != unit:
+            break
+        end -= 1
+    return s[:end]
+
+def strip_char(s: String, ch: String) -> String
+    return strip_right_char(strip_left_char(s, ch), ch)
+
+def surround(s: String, prefix: String, suffix: String) -> String
+    return prefix + s + suffix
+
+def quote_double(s: String) -> String
+    q: String = chr(34)
+    return q + s + q
+
+def quote_single(s: String) -> String
+    q: String = chr(39)
+    return q + s + q
+
+def to_snake_case(s: String) -> String
+    out: String = ""
+    prev_us: Bool = False
+    i: Int64 = 0
+    while i < len(s):
+        c: String = s[i:i + 1]
+        lc: String = lower_char(c)
+        if (lc >= "a" and lc <= "z") or (c >= "0" and c <= "9"):
+            out = out + lc
+            prev_us = False
+        else:
+            if len(out) > 0 and not prev_us:
+                out = out + "_"
+                prev_us = True
+        i += 1
+    return strip_char(out, "_")
+
+def to_kebab_case(s: String) -> String
+    out: String = ""
+    prev: Bool = False
+    i: Int64 = 0
+    while i < len(s):
+        c: String = s[i:i + 1]
+        lc: String = lower_char(c)
+        if (lc >= "a" and lc <= "z") or (c >= "0" and c <= "9"):
+            out = out + lc
+            prev = False
+        else:
+            if len(out) > 0 and not prev:
+                out = out + "-"
+                prev = True
+        i += 1
+    return strip_char(out, "-")
+
+# URL/file-friendly slug: lowercase alphanumerics separated by '-'.
+def slugify(s: String) -> String
+    return to_kebab_case(s)
+
+def indent(s: String, prefix: String) -> String
+    parts: List[String] = lines(s)
+    out: String = ""
+    i: Int32 = 0
+    while i < Int32(len(parts)):
+        if i > 0:
+            out = out + "\n"
+        out = out + prefix + parts[i]
+        i += 1
+    return out
+
+# Remove `prefix` from the start of each line when present.
+def unindent(s: String, prefix: String) -> String
+    parts: List[String] = lines(s)
+    out: String = ""
+    i: Int32 = 0
+    while i < Int32(len(parts)):
+        if i > 0:
+            out = out + "\n"
+        out = out + remove_prefix(parts[i], prefix)
+        i += 1
+    return out
+
+# Insert `insert` at byte index `index`.
+def insert_at(s: String, index: Int32, insert: String) -> String
+    i: Int64 = Int64(index)
+    if i <= 0:
+        return insert + s
+    if i >= len(s):
+        return s + insert
+    return s[:i] + insert + s[i:]
+
+# Remove `amount` bytes starting at `index`.
+def remove_at(s: String, index: Int32, amount: Int32) -> String
+    i: Int64 = Int64(index)
+    n: Int64 = Int64(amount)
+    if i < 0:
+        i = 0
+    if n <= 0:
+        return s
+    if i >= len(s):
+        return s
+    end: Int64 = i + n
+    if end > len(s):
+        end = len(s)
+    return s[:i] + s[end:]
+
+def is_ascii_letter(c: String) -> Bool
+    return is_alpha(c) and len(c) == 1
+
+def is_ascii_digit(c: String) -> Bool
+    return is_digit(c) and len(c) == 1
+

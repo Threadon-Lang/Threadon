@@ -5,11 +5,46 @@
 # `sqrt_f` takes Float64, and so on. Import what you need:
 #
 #   import math
-#   from math import gcd, is_prime
+#   from math import gcd, is_prime, sin_f, clamp_f
 #
 # Every function is defined before it is used, following the usual Threadon
 # rule. There are no module-level constants (only literal declarations are
 # allowed at module level), so pi and e are small accessor functions.
+
+# ============================================================================
+# CONSTANTS
+# ============================================================================
+
+puredef pi() -> Float64
+    return 3.141592653589793
+
+puredef tau() -> Float64
+    return 6.283185307179586
+
+puredef half_pi() -> Float64
+    return 1.5707963267948966
+
+puredef quarter_pi() -> Float64
+    return 0.7853981633974483
+
+puredef e() -> Float64
+    return 2.718281828459045
+
+puredef phi() -> Float64
+    return 1.618033988749895
+
+puredef sqrt2() -> Float64
+    return 1.4142135623730951
+
+puredef ln2() -> Float64
+    return 0.6931471805599453
+
+puredef ln10() -> Float64
+    return 2.302585092994046
+
+# ============================================================================
+# INT32 BASICS
+# ============================================================================
 
 # Absolute value for Int32. std.abs is auto-imported into main files only,
 # so modules carry their own copy.
@@ -21,6 +56,46 @@ puredef iabs(n: Int32) -> Int32
 # Public abs name for programs that import math explicitly.
 puredef abs(n: Int32) -> Int32
     return iabs(n)
+
+puredef min_int(a: Int32, b: Int32) -> Int32
+    if a < b:
+        return a
+    return b
+
+puredef max_int(a: Int32, b: Int32) -> Int32
+    if a > b:
+        return a
+    return b
+
+puredef clamp_int(x: Int32, lo: Int32, hi: Int32) -> Int32
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+# -1, 0, or 1 depending on the sign of n.
+puredef sign(n: Int32) -> Int32
+    if n < 0:
+        return -1
+    if n > 0:
+        return 1
+    return 0
+
+puredef is_even(n: Int32) -> Bool
+    return n % 2 == 0
+
+puredef is_odd(n: Int32) -> Bool
+    return n % 2 != 0
+
+# Mathematical modulo in [0, m) for m > 0. Result is non-negative.
+puredef mod_positive(n: Int32, m: Int32) -> Int32
+    if m <= 0:
+        return 0
+    r: Int32 = n % m
+    if r < 0:
+        return r + m
+    return r
 
 # Integer power by repeated squaring. A negative exponent yields 0.
 puredef pow_int(base: Int32, exp: Int32) -> Int32
@@ -62,13 +137,8 @@ puredef lcm(a: Int32, b: Int32) -> Int64
     d: Int32 = gcd(a, b)
     return Int64(iabs(a) // d) * Int64(iabs(b))
 
-# -1, 0, or 1 depending on the sign of n.
-puredef sign(n: Int32) -> Int32
-    if n < 0:
-        return -1
-    if n > 0:
-        return 1
-    return 0
+puredef is_coprime(a: Int32, b: Int32) -> Bool
+    return gcd(a, b) == 1
 
 # Trial-division primality test. Fine for modest Int32 values.
 puredef is_prime(n: Int32) -> Bool
@@ -94,104 +164,6 @@ puredef integer_sqrt(n: Int32) -> Int32
         r += 1
     return r
 
-# Truncate a Float64 towards zero.
-puredef trunc_f(x: Float64) -> Int64
-    return Int64(x)
-
-# Floor: trunc for positive values, one less for negative non-integers.
-puredef floor_f(x: Float64) -> Int64
-    whole: Int64 = Int64(x)
-    if x < 0.0:
-        if Float64(whole) != x:
-            return whole - 1
-    return whole
-
-# Ceiling: trunc for negative values, one more for positive non-integers.
-puredef ceil_f(x: Float64) -> Int64
-    whole: Int64 = Int64(x)
-    if x > 0.0:
-        if Float64(whole) != x:
-            return whole + 1
-    return whole
-
-# Round half up. Negative halves round towards zero (e.g. -1.5 -> -1).
-puredef round_f(x: Float64) -> Int64
-    return floor_f(x + 0.5)
-
-# Square root by Newton's method with a fixed number of iterations.
-puredef sqrt_f(x: Float64) -> Float64
-    if x <= 0.0:
-        return 0.0
-    g: Float64 = x
-    if g < 1.0:
-        g = 1.0
-    i: Int32 = 0
-    while i < 24:
-        g = (g + x / g) / 2.0
-        i += 1
-    return g
-
-# Hypotenuse of a right triangle, computed without overflowing on input squares.
-puredef hypot_f(a: Float64, b: Float64) -> Float64
-    x: Float64 = a
-    y: Float64 = b
-    if x < 0.0:
-        x = -x
-    if y < 0.0:
-        y = -y
-    return sqrt_f(x * x + y * y)
-
-# pi and e as Float64 values.
-puredef pi() -> Float64
-    return 3.141592653589793
-
-puredef e() -> Float64
-    return 2.718281828459045
-
-puredef to_radians(degrees: Float64) -> Float64
-    return degrees * pi() / 180.0
-
-puredef to_degrees(radians: Float64) -> Float64
-    return radians * 180.0 / pi()
-
-# Restrict a Float64 to [lo, hi].
-puredef clamp_f(x: Float64, lo: Float64, hi: Float64) -> Float64
-    if x < lo:
-        return lo
-    if x > hi:
-        return hi
-    return x
-
-# Linear interpolation between a and b, with t normally in [0, 1].
-puredef lerp_f(a: Float64, b: Float64, t: Float64) -> Float64
-    return a + (b - a) * clamp_f(t, 0.0, 1.0)
-
-# More math helpers. As everywhere in this module, names carry their type:
-# `_f` works on Float64, the rest on Int32 unless stated otherwise.
-
-puredef abs_f(x: Float64) -> Float64
-    if x < 0.0:
-        return -x
-    return x
-
-# Integer exponent. Negative exponents use a reciprocal; 0 ** negative is 0.
-puredef pow_f(base: Float64, exp: Int32) -> Float64
-    result: Float64 = 1.0
-    b: Float64 = base
-    e: Int32 = exp
-    if e < 0:
-        if b == 0.0:
-            return 0.0
-        e = -e
-        result = 1.0 / pow_f(b, e)
-        return result
-    while e > 0:
-        if e % 2 == 1:
-            result = result * b
-        b = b * b
-        e = e // 2
-    return result
-
 # Floor of log base 2; -1 for n < 1.
 puredef floor_log2(n: Int32) -> Int32
     if n < 1:
@@ -202,6 +174,23 @@ puredef floor_log2(n: Int32) -> Int32
         value = value * 2
         power += 1
     return power
+
+puredef is_power_of_two(n: Int32) -> Bool
+    if n < 1:
+        return False
+    value: Int32 = n
+    while value % 2 == 0:
+        value = value // 2
+    return value == 1
+
+# Smallest power of two >= n. Returns 1 for n <= 1.
+puredef next_power_of_two(n: Int32) -> Int32
+    if n <= 1:
+        return 1
+    value: Int32 = 1
+    while value < n:
+        value = value * 2
+    return value
 
 # Fibonacci: fib(0) = 0, fib(1) = 1, n < 0 gives 0.
 puredef fib(n: Int32) -> Int64
@@ -244,5 +233,551 @@ puredef sum_to(n: Int32) -> Int64
         return 0
     return Int64(n) * Int64(n + 1) // 2
 
+# Sum of squares 1^2 + ... + n^2 (0 for n < 1), computed in Int64.
+puredef sum_squares_to(n: Int32) -> Int64
+    if n < 1:
+        return 0
+    nn: Int64 = Int64(n)
+    return nn * (nn + 1) * (2 * nn + 1) // 6
+
+# Number of decimal digits in the absolute value of n (0 has 1 digit).
+puredef digit_count(n: Int32) -> Int32
+    value: Int32 = iabs(n)
+    if value < 10:
+        return 1
+    count: Int32 = 1
+    while value >= 10:
+        value = value // 10
+        count += 1
+    return count
+
+# Greatest value <= n that is divisible by step (step > 0).
+puredef floor_to_step(n: Int32, step: Int32) -> Int32
+    if step <= 0:
+        return n
+    r: Int32 = n % step
+    if r < 0:
+        return n - r - step
+    return n - r
+
+# Smallest value >= n that is divisible by step (step > 0).
+puredef ceil_to_step(n: Int32, step: Int32) -> Int32
+    if step <= 0:
+        return n
+    r: Int32 = n % step
+    if r == 0:
+        return n
+    if r < 0:
+        return n - r
+    return n + (step - r)
+
+# ============================================================================
+# INT64 BASICS
+# ============================================================================
+
+puredef abs_i64(n: Int64) -> Int64
+    if n < 0:
+        return -n
+    return n
+
+puredef min_i64(a: Int64, b: Int64) -> Int64
+    if a < b:
+        return a
+    return b
+
+puredef max_i64(a: Int64, b: Int64) -> Int64
+    if a > b:
+        return a
+    return b
+
+puredef clamp_i64(x: Int64, lo: Int64, hi: Int64) -> Int64
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+puredef sign_i64(n: Int64) -> Int64
+    if n < 0:
+        return -1
+    if n > 0:
+        return 1
+    return 0
+
+# ============================================================================
+# FLOAT64 BASICS
+# ============================================================================
+
+puredef abs_f(x: Float64) -> Float64
+    if x < 0.0:
+        return -x
+    return x
+
+puredef min_f(a: Float64, b: Float64) -> Float64
+    if a < b:
+        return a
+    return b
+
+puredef max_f(a: Float64, b: Float64) -> Float64
+    if a > b:
+        return a
+    return b
+
+# Restrict a Float64 to [lo, hi].
+puredef clamp_f(x: Float64, lo: Float64, hi: Float64) -> Float64
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+puredef sign_f(x: Float64) -> Float64
+    if x < 0.0:
+        return -1.0
+    if x > 0.0:
+        return 1.0
+    return 0.0
+
+puredef copysign_f(magnitude: Float64, sign_source: Float64) -> Float64
+    mag: Float64 = abs_f(magnitude)
+    if sign_source < 0.0:
+        return -mag
+    return mag
+
+puredef square_f(x: Float64) -> Float64
+    return x * x
+
+puredef cube_f(x: Float64) -> Float64
+    return x * x * x
+
+# Truncate a Float64 towards zero.
+puredef trunc_f(x: Float64) -> Int64
+    return Int64(x)
+
+# Floor: trunc for positive values, one less for negative non-integers.
+puredef floor_f(x: Float64) -> Int64
+    whole: Int64 = Int64(x)
+    if x < 0.0:
+        if Float64(whole) != x:
+            return whole - 1
+    return whole
+
+# Ceiling: trunc for negative values, one more for positive non-integers.
+puredef ceil_f(x: Float64) -> Int64
+    whole: Int64 = Int64(x)
+    if x > 0.0:
+        if Float64(whole) != x:
+            return whole + 1
+    return whole
+
+# Round half up. Negative halves round towards zero (e.g. -1.5 -> -1).
+puredef round_f(x: Float64) -> Int64
+    return floor_f(x + 0.5)
+
+puredef fract_f(x: Float64) -> Float64
+    return x - Float64(floor_f(x))
+
+# Floating-point modulo with result in [0, m) for m > 0.
+puredef mod_f(x: Float64, m: Float64) -> Float64
+    if m <= 0.0:
+        return 0.0
+    q: Float64 = Float64(floor_f(x / m))
+    r: Float64 = x - q * m
+    if r < 0.0:
+        return r + m
+    return r
+
+puredef wrap_f(x: Float64, lo: Float64, hi: Float64) -> Float64
+    span: Float64 = hi - lo
+    if span <= 0.0:
+        return lo
+    return lo + mod_f(x - lo, span)
+
 puredef avg_f(a: Float64, b: Float64) -> Float64
     return (a + b) / 2.0
+
+puredef approx_eq_f(a: Float64, b: Float64, eps: Float64 = 0.000001) -> Bool
+    diff: Float64 = a - b
+    if diff < 0.0:
+        diff = -diff
+    return diff <= eps
+
+# Linear interpolation between a and b, with t clamped to [0, 1].
+puredef lerp_f(a: Float64, b: Float64, t: Float64) -> Float64
+    return a + (b - a) * clamp_f(t, 0.0, 1.0)
+
+# Linear interpolation with unclamped t.
+puredef lerp_unclamped_f(a: Float64, b: Float64, t: Float64) -> Float64
+    return a + (b - a) * t
+
+# Inverse of lerp. Returns 0 when a == b.
+puredef inverse_lerp_f(a: Float64, b: Float64, value: Float64) -> Float64
+    if a == b:
+        return 0.0
+    return (value - a) / (b - a)
+
+# Map value from [in_lo, in_hi] to [out_lo, out_hi].
+puredef remap_f(value: Float64, in_lo: Float64, in_hi: Float64, out_lo: Float64, out_hi: Float64) -> Float64
+    t: Float64 = inverse_lerp_f(in_lo, in_hi, value)
+    return lerp_unclamped_f(out_lo, out_hi, t)
+
+puredef step_f(edge: Float64, x: Float64) -> Float64
+    if x < edge:
+        return 0.0
+    return 1.0
+
+puredef smoothstep_f(edge0: Float64, edge1: Float64, x: Float64) -> Float64
+    t: Float64 = clamp_f(inverse_lerp_f(edge0, edge1, x), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+puredef smootherstep_f(edge0: Float64, edge1: Float64, x: Float64) -> Float64
+    t: Float64 = clamp_f(inverse_lerp_f(edge0, edge1, x), 0.0, 1.0)
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+# Distance between two 1D points.
+puredef distance_f(a: Float64, b: Float64) -> Float64
+    return abs_f(a - b)
+
+# ============================================================================
+# POWERS / ROOTS
+# ============================================================================
+
+# Integer exponent. Negative exponents use a reciprocal; 0 ** negative is 0.
+puredef pow_f(base: Float64, exp: Int32) -> Float64
+    result: Float64 = 1.0
+    b: Float64 = base
+    e: Int32 = exp
+    if e < 0:
+        if b == 0.0:
+            return 0.0
+        e = -e
+        result = 1.0 / pow_f(b, e)
+        return result
+    while e > 0:
+        if e % 2 == 1:
+            result = result * b
+        b = b * b
+        e = e // 2
+    return result
+
+# Square root by Newton's method with a fixed number of iterations.
+puredef sqrt_f(x: Float64) -> Float64
+    if x <= 0.0:
+        return 0.0
+    g: Float64 = x
+    if g < 1.0:
+        g = 1.0
+    i: Int32 = 0
+    while i < 24:
+        g = (g + x / g) / 2.0
+        i += 1
+    return g
+
+# Cube root by Newton's method. Supports negative values.
+puredef cbrt_f(x: Float64) -> Float64
+    if x == 0.0:
+        return 0.0
+    neg: Bool = x < 0.0
+    value: Float64 = x
+    if neg:
+        value = -x
+    g: Float64 = value
+    if g < 1.0:
+        g = 1.0
+    i: Int32 = 0
+    while i < 40:
+        g = (2.0 * g + value / (g * g)) / 3.0
+        i += 1
+    if neg:
+        return -g
+    return g
+
+# Hypotenuse of a right triangle.
+puredef hypot_f(a: Float64, b: Float64) -> Float64
+    x: Float64 = abs_f(a)
+    y: Float64 = abs_f(b)
+    return sqrt_f(x * x + y * y)
+
+puredef hypot3_f(a: Float64, b: Float64, c: Float64) -> Float64
+    return sqrt_f(a * a + b * b + c * c)
+
+# ============================================================================
+# EXP / LOG
+# ============================================================================
+
+# Exponential function via range reduction and Taylor series.
+puredef exp_f(x: Float64) -> Float64
+    # Range reduction: exp(x) = 2^k * exp(r), r in [-ln2/2, ln2/2]
+    k: Int64 = round_f(x / ln2())
+    r: Float64 = x - Float64(k) * ln2()
+    # Taylor series for exp(r)
+    term: Float64 = 1.0
+    total: Float64 = 1.0
+    i: Int32 = 1
+    while i < 24:
+        term = term * r / Float64(i)
+        total = total + term
+        i += 1
+    # Multiply by 2^k
+    if k >= 0:
+        j: Int64 = 0
+        while j < k:
+            total = total * 2.0
+            j = j + 1
+        return total
+    j: Int64 = 0
+    nk: Int64 = -k
+    while j < nk:
+        total = total * 0.5
+        j = j + 1
+    return total
+
+# Natural logarithm via atanh-series on (y-1)/(y+1).
+puredef ln_f(x: Float64) -> Float64
+    if x <= 0.0:
+        return -1000000000.0
+    # Range reduction: x = m * 2^k, m in [0.5, 1)
+    m: Float64 = x
+    k: Int32 = 0
+    while m >= 2.0:
+        m = m * 0.5
+        k += 1
+    while m < 0.5:
+        m = m * 2.0
+        k -= 1
+    # ln(m) using atanh series: ln(m) = 2 * (t + t^3/3 + t^5/5 + ...)
+    t: Float64 = (m - 1.0) / (m + 1.0)
+    t2: Float64 = t * t
+    term: Float64 = t
+    total: Float64 = t
+    i: Int32 = 1
+    while i < 40:
+        term = term * t2
+        denom: Float64 = Float64(2 * i + 1)
+        total = total + term / denom
+        i += 1
+    return 2.0 * total + Float64(k) * ln2()
+
+puredef log2_f(x: Float64) -> Float64
+    return ln_f(x) / ln2()
+
+puredef log10_f(x: Float64) -> Float64
+    return ln_f(x) / ln10()
+
+puredef log_base_f(x: Float64, base: Float64) -> Float64
+    return ln_f(x) / ln_f(base)
+
+# Real power for positive bases: a^b = exp(b * ln(a)).
+# For a == 0, returns 0 for b > 0 else 0. For negative a, only integer b is
+# supported via pow_f.
+puredef pow_ff(base: Float64, exp: Float64) -> Float64
+    if base == 0.0:
+        return 0.0
+    if base < 0.0:
+        # Support integer exponents for negative bases.
+        whole: Int64 = round_f(exp)
+        if approx_eq_f(exp, Float64(whole), 0.000000001):
+            return pow_f(base, Int32(whole))
+        return 0.0
+    return exp_f(exp * ln_f(base))
+
+# ============================================================================
+# TRIGONOMETRY
+# ============================================================================
+
+# Normalize angle to [-pi, pi].
+puredef normalize_angle_rad(x: Float64) -> Float64
+    r: Float64 = mod_f(x + pi(), tau())
+    if r < 0.0:
+        r = r + tau()
+    return r - pi()
+
+# Normalize angle to [-180, 180].
+puredef normalize_angle_deg(x: Float64) -> Float64
+    r: Float64 = mod_f(x + 180.0, 360.0)
+    if r < 0.0:
+        r = r + 360.0
+    return r - 180.0
+
+puredef angle_diff_rad(a: Float64, b: Float64) -> Float64
+    return normalize_angle_rad(b - a)
+
+puredef sin_f(x: Float64) -> Float64
+    y: Float64 = normalize_angle_rad(x)
+    # Taylor series: x - x^3/6 + x^5/120 - x^7/5040 + x^9/362880
+    y2: Float64 = y * y
+    y3: Float64 = y2 * y
+    y5: Float64 = y3 * y2
+    y7: Float64 = y5 * y2
+    y9: Float64 = y7 * y2
+    return y - y3 / 6.0 + y5 / 120.0 - y7 / 5040.0 + y9 / 362880.0
+
+puredef cos_f(x: Float64) -> Float64
+    return sin_f(x + half_pi())
+
+puredef tan_f(x: Float64) -> Float64
+    c: Float64 = cos_f(x)
+    if abs_f(c) < 0.0000000001:
+        if c < 0.0:
+            return -1000000000.0
+        return 1000000000.0
+    return sin_f(x) / c
+
+# Taylor series for atan on small |x|.
+puredef atan_small_f(x: Float64) -> Float64
+    x2: Float64 = x * x
+    term: Float64 = x
+    total: Float64 = x
+    i: Int32 = 1
+    while i < 30:
+        term = term * (0.0 - x2)
+        denom: Float64 = Float64(2 * i + 1)
+        total = total + term / denom
+        i += 1
+    return total
+
+# Arctangent. Reduces argument for fast convergence, then uses Taylor series.
+puredef atan_f(x: Float64) -> Float64
+    if x < 0.0:
+        return 0.0 - atan_f(0.0 - x)
+    if x > 1.0:
+        return half_pi() - atan_f(1.0 / x)
+    # Reduce to [0, 2-sqrt(3)] (~0.268) for fast convergence
+    if x > 0.2679491924311227:
+        # atan(x) = pi/6 + atan((x*sqrt(3)-1)/(sqrt(3)+x))
+        s3: Float64 = 1.7320508075688772
+        reduced: Float64 = (x * s3 - 1.0) / (s3 + x)
+        return pi() / 6.0 + atan_small_f(reduced)
+    return atan_small_f(x)
+
+puredef atan2_f(y: Float64, x: Float64) -> Float64
+    if x > 0.0:
+        return atan_f(y / x)
+    if x < 0.0:
+        if y >= 0.0:
+            return atan_f(y / x) + pi()
+        return atan_f(y / x) - pi()
+    if y > 0.0:
+        return half_pi()
+    if y < 0.0:
+        return -half_pi()
+    return 0.0
+
+# asin via atan2 identity: asin(x) = atan2(x, sqrt(1-x^2)).
+puredef asin_f(x: Float64) -> Float64
+    v: Float64 = clamp_f(x, -1.0, 1.0)
+    return atan2_f(v, sqrt_f(1.0 - v * v))
+
+# acos via atan2 identity.
+puredef acos_f(x: Float64) -> Float64
+    v: Float64 = clamp_f(x, -1.0, 1.0)
+    return atan2_f(sqrt_f(1.0 - v * v), v)
+
+puredef to_radians(degrees: Float64) -> Float64
+    return degrees * pi() / 180.0
+
+puredef to_degrees(radians: Float64) -> Float64
+    return radians * 180.0 / pi()
+
+# ============================================================================
+# HYPERBOLIC
+# ============================================================================
+
+puredef sinh_f(x: Float64) -> Float64
+    ex: Float64 = exp_f(x)
+    return (ex - 1.0 / ex) * 0.5
+
+puredef cosh_f(x: Float64) -> Float64
+    ex: Float64 = exp_f(x)
+    return (ex + 1.0 / ex) * 0.5
+
+puredef tanh_f(x: Float64) -> Float64
+    ex2: Float64 = exp_f(2.0 * x)
+    return (ex2 - 1.0) / (ex2 + 1.0)
+
+# ============================================================================
+# EASING / CURVES
+# ============================================================================
+
+puredef linear_f(t: Float64) -> Float64
+    return clamp_f(t, 0.0, 1.0)
+
+puredef ease_in_quad_f(t: Float64) -> Float64
+    x: Float64 = clamp_f(t, 0.0, 1.0)
+    return x * x
+
+puredef ease_out_quad_f(t: Float64) -> Float64
+    x: Float64 = clamp_f(t, 0.0, 1.0)
+    inv: Float64 = 1.0 - x
+    return 1.0 - inv * inv
+
+puredef ease_in_out_quad_f(t: Float64) -> Float64
+    x: Float64 = clamp_f(t, 0.0, 1.0)
+    if x < 0.5:
+        return 2.0 * x * x
+    inv: Float64 = -2.0 * x + 2.0
+    return 1.0 - inv * inv * 0.5
+
+puredef ease_in_cubic_f(t: Float64) -> Float64
+    x: Float64 = clamp_f(t, 0.0, 1.0)
+    return x * x * x
+
+puredef ease_out_cubic_f(t: Float64) -> Float64
+    x: Float64 = clamp_f(t, 0.0, 1.0)
+    inv: Float64 = 1.0 - x
+    return 1.0 - inv * inv * inv
+
+puredef ease_in_out_cubic_f(t: Float64) -> Float64
+    x: Float64 = clamp_f(t, 0.0, 1.0)
+    if x < 0.5:
+        return 4.0 * x * x * x
+    inv: Float64 = -2.0 * x + 2.0
+    return 1.0 - inv * inv * inv * 0.5
+
+# ============================================================================
+# GEOMETRY HELPERS (scalars)
+# ============================================================================
+
+puredef deg_to_rad(degrees: Float64) -> Float64
+    return to_radians(degrees)
+
+puredef rad_to_deg(radians: Float64) -> Float64
+    return to_degrees(radians)
+
+puredef circle_area_f(radius: Float64) -> Float64
+    return pi() * radius * radius
+
+puredef circle_circumference_f(radius: Float64) -> Float64
+    return tau() * radius
+
+puredef sphere_volume_f(radius: Float64) -> Float64
+    return 4.0 / 3.0 * pi() * radius * radius * radius
+
+puredef sphere_surface_f(radius: Float64) -> Float64
+    return 4.0 * pi() * radius * radius
+
+puredef distance2_f(x1: Float64, y1: Float64, x2: Float64, y2: Float64) -> Float64
+    dx: Float64 = x2 - x1
+    dy: Float64 = y2 - y1
+    return sqrt_f(dx * dx + dy * dy)
+
+puredef distance3_f(x1: Float64, y1: Float64, z1: Float64, x2: Float64, y2: Float64, z2: Float64) -> Float64
+    dx: Float64 = x2 - x1
+    dy: Float64 = y2 - y1
+    dz: Float64 = z2 - z1
+    return sqrt_f(dx * dx + dy * dy + dz * dz)
+
+puredef dot2_f(x1: Float64, y1: Float64, x2: Float64, y2: Float64) -> Float64
+    return x1 * x2 + y1 * y2
+
+puredef lerp_angle_rad_f(a: Float64, b: Float64, t: Float64) -> Float64
+    diff: Float64 = angle_diff_rad(a, b)
+    return a + diff * clamp_f(t, 0.0, 1.0)
+
+# Returns 1.0 when value is within [lo, hi], else 0.0.
+puredef in_range_f(value: Float64, lo: Float64, hi: Float64) -> Float64
+    if value < lo:
+        return 0.0
+    if value > hi:
+        return 0.0
+    return 1.0

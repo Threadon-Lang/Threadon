@@ -71,3 +71,163 @@ def shuffle_int(xs: List[Int32]) -> List[Int32]
 # Roll a die with `sides` faces (1 through sides).
 def dice(sides: Int32) -> Int32
     return randint(1, sides)
+
+# ---------------------------------------------------------------------------
+# More helpers
+# ---------------------------------------------------------------------------
+
+# Random Bool.
+def rand_bool() -> Bool
+    return next_int() % 2 == 0
+
+# 1 in n chance (True with probability 1/n). n <= 0 returns False.
+def one_in(n: Int32) -> Bool
+    if n <= 0:
+        return False
+    return randint(1, n) == 1
+
+# Uniform Float64 in [lo, hi).
+def uniform(lo: Float64, hi: Float64) -> Float64
+    return lo + rand_float() * (hi - lo)
+
+# Uniform Float64 in [lo, hi) (alias-style name).
+def rand_range_float(lo: Float64, hi: Float64) -> Float64
+    return uniform(lo, hi)
+
+# Random integer in [0, n) (0 when n <= 0).
+def randrange(n: Int32) -> Int32
+    if n <= 0:
+        return 0
+    return Int32(next_int() % Int64(n))
+
+# Random sign: -1 or 1.
+def rand_sign() -> Int32
+    if rand_bool():
+        return 1
+    return -1
+
+# Random byte-like integer in [0, 255].
+def rand_byte() -> Int32
+    return randint(0, 255)
+
+# Roll `count` dice with `sides` faces and return the total.
+def roll_sum(count: Int32, sides: Int32) -> Int32
+    total: Int32 = 0
+    i: Int32 = 0
+    while i < count:
+        total = total + dice(sides)
+        i += 1
+    return total
+
+# Return a list of `count` random integers in [lo, hi].
+def randint_list(count: Int32, lo: Int32, hi: Int32) -> List[Int32]
+    out: List[Int32] = []
+    i: Int32 = 0
+    while i < count:
+        out.append(randint(lo, hi))
+        i += 1
+    return out
+
+# Pick a random element from a string list ("" for empty list).
+def choice_str(xs: List[String]) -> String
+    if len(xs) == 0:
+        return ""
+    i: Int32 = Int32(next_int() % Int64(len(xs)))
+    return xs[i]
+
+# Fisher-Yates shuffle of a COPY of a string list.
+def shuffle_str(xs: List[String]) -> List[String]
+    out: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(xs)):
+        out.append(xs[i])
+        i += 1
+    i = Int32(len(out)) - 1
+    while i > 0:
+        j: Int32 = Int32(next_int() % Int64(i + 1))
+        tmp: String = out[i]
+        out[i] = out[j]
+        out[j] = tmp
+        i -= 1
+    return out
+
+# Sample k unique elements from xs (order follows shuffled copy). If k >= len(xs), returns a shuffled copy.
+def sample_int(xs: List[Int32], k: Int32) -> List[Int32]
+    shuffled: List[Int32] = shuffle_int(xs)
+    out: List[Int32] = []
+    n: Int32 = k
+    if n > Int32(len(shuffled)):
+        n = Int32(len(shuffled))
+    i: Int32 = 0
+    while i < n:
+        out.append(shuffled[i])
+        i += 1
+    return out
+
+# Sample k unique elements from a string list.
+def sample_str(xs: List[String], k: Int32) -> List[String]
+    shuffled: List[String] = shuffle_str(xs)
+    out: List[String] = []
+    n: Int32 = k
+    if n > Int32(len(shuffled)):
+        n = Int32(len(shuffled))
+    i: Int32 = 0
+    while i < n:
+        out.append(shuffled[i])
+        i += 1
+    return out
+
+# Random lowercase hex string of `n` chars.
+def rand_hex(n: Int32) -> String
+    digits: String = "0123456789abcdef"
+    out: String = ""
+    i: Int32 = 0
+    while i < n:
+        idx: Int32 = randrange(16)
+        out = out + digits[idx:idx + 1]
+        i += 1
+    return out
+
+# Random alphanumeric string (ASCII letters + digits) of length n.
+def rand_alnum(n: Int32) -> String
+    alphabet: String = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    out: String = ""
+    i: Int32 = 0
+    while i < n:
+        idx: Int32 = randrange(62)
+        out = out + alphabet[idx:idx + 1]
+        i += 1
+    return out
+
+# Pick a random character from a string ("" if empty).
+def choice_char(s: String) -> String
+    if len(s) == 0:
+        return ""
+    idx: Int32 = randrange(Int32(len(s)))
+    return s[idx:idx + 1]
+
+# Shuffle the characters of a string.
+def shuffle_string(s: String) -> String
+    chars: List[String] = []
+    i: Int32 = 0
+    while i < Int32(len(s)):
+        chars.append(s[i:i + 1])
+        i += 1
+    chars = shuffle_str(chars)
+    out: String = ""
+    i = 0
+    while i < Int32(len(chars)):
+        out = out + chars[i]
+        i += 1
+    return out
+
+# Random string of length n built from the given alphabet string.
+def random_string(alphabet: String, n: Int32) -> String
+    if len(alphabet) == 0:
+        return ""
+    out: String = ""
+    i: Int32 = 0
+    while i < n:
+        out = out + choice_char(alphabet)
+        i += 1
+    return out
