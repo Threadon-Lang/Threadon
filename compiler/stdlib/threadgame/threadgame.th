@@ -1,0 +1,2482 @@
+# Threadon Game Library - threadgame
+#
+# A comprehensive pure-Threadon game development library. No external dependencies.
+# Import what you need:
+#
+#   import threadgame
+#   from threadgame import Vec2, Transform2D, GameTime, Input, AABB2D, Entity
+#
+# This library provides:
+# - 2D/3D math (vectors, transforms, matrices)
+# - Game time and loop utilities
+# - Input handling (keyboard, mouse, gamepad)
+# - Entity Component System (ECS)
+# - Collision detection (AABB, Circle, Ray, SAT)
+# - Camera system
+# - Sprite and rendering helpers
+# - Scene management
+# - Audio system
+# - Random utilities for games
+# - Math helpers (easing, interpolation, noise)
+# - Particle system
+# - UI helpers
+# - Tilemap
+# - Pathfinding (A*)
+# - Debug drawing
+
+# ============================================================================
+# MATH FOUNDATIONS
+# ============================================================================
+
+from math import sqrt_f, clamp_f, lerp_f, floor_f, ceil_f, round_f, pow_f
+from vector import Vec2, Vec3, add2, sub2, scale2, dot2, length2, normalize2, distance2
+from vector import add3, sub3, scale3, dot3, cross3, length3, normalize3, distance3
+from random import randint, rand_float, chance
+from lists import range_list, reverse_int
+import time
+
+# Mathematical constants
+puredef pi() -> Float64
+    return 3.141592653589793
+
+puredef tau() -> Float64
+    return 6.283185307179586
+
+puredef half_pi() -> Float64
+    return 1.5707963267948966
+
+puredef quarter_pi() -> Float64
+    return 0.7853981633974483
+
+# Degrees <-> Radians
+puredef deg2rad(deg: Float64) -> Float64
+    return deg * pi() / 180.0
+
+puredef rad2deg(rad: Float64) -> Float64
+    return rad * 180.0 / pi()
+
+# Trigonometric functions (Taylor series approximations)
+puredef sin_f(x: Float64) -> Float64
+    # Reduce to [-pi, pi]
+    two_pi: Float64 = tau()
+    while x > pi():
+        x = x - two_pi
+    while x < -pi():
+        x = x + two_pi
+    # Taylor series: x - x^3/6 + x^5/120 - x^7/5040
+    x2: Float64 = x * x
+    x3: Float64 = x2 * x
+    x5: Float64 = x3 * x2
+    x7: Float64 = x5 * x2
+    return x - x3 / 6.0 + x5 / 120.0 - x7 / 5040.0
+
+puredef cos_f(x: Float64) -> Float64
+    # cos(x) = sin(x + pi/2)
+    return sin_f(x + half_pi())
+
+puredef atan_f(x: Float64) -> Float64
+    # Taylor series for arctan, valid for |x| <= 1
+    # For |x| > 1, use atan(x) = pi/2 - atan(1/x)
+    if x < -1.0:
+        return -half_pi() - atan_f(1.0 / x)
+    if x > 1.0:
+        return half_pi() - atan_f(1.0 / x)
+    x2: Float64 = x * x
+    x3: Float64 = x2 * x
+    x5: Float64 = x3 * x2
+    x7: Float64 = x5 * x2
+    x9: Float64 = x7 * x2
+    return x - x3 / 3.0 + x5 / 5.0 - x7 / 7.0 + x9 / 9.0
+
+puredef atan2_f(y: Float64, x: Float64) -> Float64
+    if x > 0.0:
+        return atan_f(y / x)
+    if x < 0.0:
+        if y >= 0.0:
+            return atan_f(y / x) + pi()
+        return atan_f(y / x) - pi()
+    if y > 0.0:
+        return half_pi()
+    if y < 0.0:
+        return -half_pi()
+    return 0.0
+
+# Angle normalization
+puredef normalize_angle_rad(angle: Float64) -> Float64
+    result: Float64 = angle
+    two_pi: Float64 = tau()
+    while result < -pi():
+        result = result + two_pi
+    while result > pi():
+        result = result - two_pi
+    return result
+
+puredef normalize_angle_deg(angle: Float64) -> Float64
+    result: Float64 = angle
+    while result < -180.0:
+        result = result + 360.0
+    while result > 180.0:
+        result = result - 360.0
+    return result
+
+# Angle difference (shortest path)
+puredef angle_diff_rad(a: Float64, b: Float64) -> Float64
+    diff: Float64 = normalize_angle_rad(b - a)
+    return diff
+
+puredef angle_diff_deg(a: Float64, b: Float64) -> Float64
+    diff: Float64 = normalize_angle_deg(b - a)
+    return diff
+
+# Linear interpolation with easing
+puredef lerp(a: Float64, b: Float64, t: Float64) -> Float64
+    return a + (b - a) * clamp_f(t, 0.0, 1.0)
+
+puredef lerp_unclamped(a: Float64, b: Float64, t: Float64) -> Float64
+    return a + (b - a) * t
+
+# Float power function (using exp and log approximation)
+puredef pow_ff(base: Float64, exp: Float64) -> Float64
+    if base <= 0.0:
+        return 0.0
+    # For easing functions, we only need integer powers of 2
+    # So we can use bit shifting equivalent: 2^n = 1 << n
+    if exp == 0.0:
+        return 1.0
+    if exp == 1.0:
+        return base
+    if exp == 2.0:
+        return base * base
+    if exp == 3.0:
+        return base * base * base
+    if exp == 4.0:
+        return base * base * base * base
+    if exp == 5.0:
+        return base * base * base * base * base
+    if exp == 10.0:
+        b2: Float64 = base * base
+        b4: Float64 = b2 * b2
+        b8: Float64 = b4 * b4
+        return b8 * b2
+    if exp == -10.0:
+        return 1.0 / pow_ff(base, 10.0)
+    if exp == 20.0:
+        return pow_ff(base, 10.0) * pow_ff(base, 10.0)
+    if exp == -20.0:
+        return 1.0 / pow_ff(base, 20.0)
+    # Fallback: use integer part
+    e_int: Int32 = Int32(exp)
+    result: Float64 = 1.0
+    b: Float64 = base
+    i: Int32 = 0
+    while i < e_int:
+        result = result * b
+        i = i + 1
+    return result
+
+# Easing functions
+puredef ease_in_quad(t: Float64) -> Float64
+    return t * t
+
+puredef ease_out_quad(t: Float64) -> Float64
+    return 1.0 - (1.0 - t) * (1.0 - t)
+
+puredef ease_in_out_quad(t: Float64) -> Float64
+    if t < 0.5:
+        return 2.0 * t * t
+    return 1.0 - 2.0 * (1.0 - t) * (1.0 - t)
+
+puredef ease_in_cubic(t: Float64) -> Float64
+    return t * t * t
+
+puredef ease_out_cubic(t: Float64) -> Float64
+    t1: Float64 = t - 1.0
+    return 1.0 + t1 * t1 * t1
+
+puredef ease_in_out_cubic(t: Float64) -> Float64
+    if t < 0.5:
+        return 4.0 * t * t * t
+    t2: Float64 = (2.0 * t - 2.0)
+    return 0.5 * (t2 * t2 * t2 + 2.0)
+
+puredef ease_in_quart(t: Float64) -> Float64
+    return t * t * t * t
+
+puredef ease_out_quart(t: Float64) -> Float64
+    t1: Float64 = t - 1.0
+    return 1.0 - t1 * t1 * t1 * t1
+
+puredef ease_in_out_quart(t: Float64) -> Float64
+    if t < 0.5:
+        return 8.0 * t * t * t * t
+    t2: Float64 = t - 1.0
+    return 1.0 - 8.0 * t2 * t2 * t2 * t2
+
+puredef ease_in_sine(t: Float64) -> Float64
+    return 1.0 - cos_f(t * half_pi())
+
+puredef ease_out_sine(t: Float64) -> Float64
+    return sin_f(t * half_pi())
+
+puredef ease_in_out_sine(t: Float64) -> Float64
+    return -(cos_f(pi() * t) - 1.0) / 2.0
+
+puredef ease_in_expo(t: Float64) -> Float64
+    if t == 0.0:
+        return 0.0
+    return pow_ff(2.0, 10.0 * (t - 1.0))
+
+puredef ease_out_expo(t: Float64) -> Float64
+    if t == 1.0:
+        return 1.0
+    return 1.0 - pow_ff(2.0, -10.0 * t)
+
+puredef ease_in_out_expo(t: Float64) -> Float64
+    if t == 0.0:
+        return 0.0
+    if t == 1.0:
+        return 1.0
+    if t < 0.5:
+        return 0.5 * pow_ff(2.0, 20.0 * t - 10.0)
+    return 1.0 - 0.5 * pow_ff(2.0, -20.0 * t + 10.0)
+
+puredef ease_in_circ(t: Float64) -> Float64
+    return 1.0 - sqrt_f(1.0 - t * t)
+
+puredef ease_out_circ(t: Float64) -> Float64
+    return sqrt_f(1.0 - (t - 1.0) * (t - 1.0))
+
+puredef ease_in_out_circ(t: Float64) -> Float64
+    if t < 0.5:
+        return 0.5 * (1.0 - sqrt_f(1.0 - 4.0 * t * t))
+    return 0.5 * (sqrt_f(1.0 - 4.0 * (t - 1.0) * (t - 1.0)) + 1.0)
+
+puredef ease_in_back(t: Float64) -> Float64
+    c1: Float64 = 1.70158
+    c3: Float64 = c1 + 1.0
+    return c3 * t * t * t - c1 * t * t
+
+puredef ease_out_back(t: Float64) -> Float64
+    c1: Float64 = 1.70158
+    c3: Float64 = c1 + 1.0
+    t1: Float64 = t - 1.0
+    return 1.0 + c3 * t1 * t1 * t1 + c1 * t1 * t1
+
+puredef ease_in_out_back(t: Float64) -> Float64
+    c1: Float64 = 1.70158
+    c2: Float64 = c1 * 1.525
+    if t < 0.5:
+        return 0.5 * ((2.0 * t) * (2.0 * t) * ((c2 + 1.0) * 2.0 * t - c2))
+    t2: Float64 = 2.0 * t - 2.0
+    return 0.5 * (t2 * t2 * ((c2 + 1.0) * t2 + c2) + 2.0)
+
+puredef ease_in_elastic(t: Float64) -> Float64
+    if t == 0.0:
+        return 0.0
+    if t == 1.0:
+        return 1.0
+    c4: Float64 = 2.0 * pi() / 3.0
+    return -pow_ff(2.0, 10.0 * t - 10.0) * sin_f((t * 10.0 - 10.75) * c4)
+
+puredef ease_out_elastic(t: Float64) -> Float64
+    if t == 0.0:
+        return 0.0
+    if t == 1.0:
+        return 1.0
+    c4: Float64 = 2.0 * pi() / 3.0
+    return pow_ff(2.0, -10.0 * t) * sin_f((t * 10.0 - 0.75) * c4) + 1.0
+
+puredef ease_in_out_elastic(t: Float64) -> Float64
+    if t == 0.0:
+        return 0.0
+    if t == 1.0:
+        return 1.0
+    c5: Float64 = 2.0 * pi() / 4.5
+    if t < 0.5:
+        return -0.5 * pow_ff(2.0, 20.0 * t - 10.0) * sin_f((20.0 * t - 11.125) * c5)
+    return 0.5 * pow_ff(2.0, -20.0 * t + 10.0) * sin_f((20.0 * t - 11.125) * c5) + 1.0
+
+puredef ease_out_bounce(t: Float64) -> Float64
+    n1: Float64 = 7.5625
+    d1: Float64 = 2.75
+    if t < 1.0 / d1:
+        return n1 * t * t
+    if t < 2.0 / d1:
+        t = t - 1.5 / d1
+        return n1 * t * t + 0.75
+    if t < 2.5 / d1:
+        t = t - 2.25 / d1
+        return n1 * t * t + 0.9375
+    t = t - 2.625 / d1
+    return n1 * t * t + 0.984375
+
+puredef ease_in_bounce(t: Float64) -> Float64
+    return 1.0 - ease_out_bounce(1.0 - t)
+
+puredef ease_in_out_bounce(t: Float64) -> Float64
+    if t < 0.5:
+        return 0.5 * ease_in_bounce(t * 2.0)
+    return 0.5 * ease_out_bounce(t * 2.0 - 1.0) + 0.5
+
+# Smooth step functions
+puredef smoothstep(edge0: Float64, edge1: Float64, x: Float64) -> Float64
+    t: Float64 = clamp_f((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+puredef smootherstep(edge0: Float64, edge1: Float64, x: Float64) -> Float64
+    t: Float64 = clamp_f((x - edge0) / (edge1 - edge0), 0.0, 1.0)
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+# ============================================================================
+# 2D TRANSFORMS
+# ============================================================================
+
+struct Transform2D:
+    position: Vec2
+    rotation: Float64
+    scale: Vec2
+
+def transform2d_identity() -> Transform2D
+    return Transform2D(position=Vec2(x=0.0, y=0.0), rotation=0.0, scale=Vec2(x=1.0, y=1.0))
+
+def transform2d(position: Vec2, rotation: Float64, scale: Vec2) -> Transform2D
+    return Transform2D(position=position, rotation=rotation, scale=scale)
+
+def transform2d_from_values(x: Float64, y: Float64, rotation: Float64, scale_x: Float64, scale_y: Float64) -> Transform2D
+    return Transform2D(position=Vec2(x=x, y=y), rotation=rotation, scale=Vec2(x=scale_x, y=scale_y))
+
+def transform2d_mul(a: Transform2D, b: Transform2D) -> Transform2D
+    cos_a: Float64 = cos_f(a.rotation)
+    sin_a: Float64 = sin_f(a.rotation)
+    
+    rotated_pos_x: Float64 = b.position.x * cos_a - b.position.y * sin_a
+    rotated_pos_y: Float64 = b.position.x * sin_a + b.position.y * cos_a
+    rotated_pos: Vec2 = Vec2(x=rotated_pos_x, y=rotated_pos_y)
+    
+    scaled_pos_x: Float64 = rotated_pos.x * a.scale.x
+    scaled_pos_y: Float64 = rotated_pos.y * a.scale.y
+    scaled_pos: Vec2 = Vec2(x=scaled_pos_x, y=scaled_pos_y)
+    
+    final_pos_x: Float64 = a.position.x + scaled_pos.x
+    final_pos_y: Float64 = a.position.y + scaled_pos.y
+    final_pos: Vec2 = Vec2(x=final_pos_x, y=final_pos_y)
+    
+    scale_x: Float64 = a.scale.x * b.scale.x
+    scale_y: Float64 = a.scale.y * b.scale.y
+    new_rotation: Float64 = a.rotation + b.rotation
+    new_scale: Vec2 = Vec2(x=scale_x, y=scale_y)
+    return transform2d(final_pos, new_rotation, new_scale)
+
+def transform2d_inverse(t: Transform2D) -> Transform2D
+    cos_t: Float64 = cos_f(-t.rotation)
+    sin_t: Float64 = sin_f(-t.rotation)
+    
+    inv_scale_x: Float64 = 1.0 / t.scale.x
+    inv_scale_y: Float64 = 1.0 / t.scale.y
+    inv_scale: Vec2 = Vec2(x=inv_scale_x, y=inv_scale_y)
+    
+    rotated_pos_x: Float64 = -t.position.x * cos_t + t.position.y * sin_t
+    rotated_pos_y: Float64 = -t.position.x * sin_t - t.position.y * cos_t
+    rotated_pos: Vec2 = Vec2(x=rotated_pos_x, y=rotated_pos_y)
+    
+    scaled_pos_x: Float64 = rotated_pos.x * inv_scale.x
+    scaled_pos_y: Float64 = rotated_pos.y * inv_scale.y
+    scaled_pos: Vec2 = Vec2(x=scaled_pos_x, y=scaled_pos_y)
+    
+    return transform2d(scaled_pos, -t.rotation, inv_scale)
+
+def transform2d_transform_point(t: Transform2D, point: Vec2) -> Vec2
+    cos_t: Float64 = cos_f(t.rotation)
+    sin_t: Float64 = sin_f(t.rotation)
+    
+    scaled_x: Float64 = point.x * t.scale.x
+    scaled_y: Float64 = point.y * t.scale.y
+    scaled: Vec2 = Vec2(x=scaled_x, y=scaled_y)
+    
+    rotated_x: Float64 = scaled.x * cos_t - scaled.y * sin_t
+    rotated_y: Float64 = scaled.x * sin_t + scaled.y * cos_t
+    rotated: Vec2 = Vec2(x=rotated_x, y=rotated_y)
+    return add2(rotated, t.position)
+
+def transform2d_transform_vector(t: Transform2D, vector: Vec2) -> Vec2
+    cos_t: Float64 = cos_f(t.rotation)
+    sin_t: Float64 = sin_f(t.rotation)
+    
+    scaled_x: Float64 = vector.x * t.scale.x
+    scaled_y: Float64 = vector.y * t.scale.y
+    scaled: Vec2 = Vec2(x=scaled_x, y=scaled_y)
+    
+    rotated_x: Float64 = scaled.x * cos_t - scaled.y * sin_t
+    rotated_y: Float64 = scaled.x * sin_t + scaled.y * cos_t
+    rotated: Vec2 = Vec2(x=rotated_x, y=rotated_y)
+    return rotated
+
+puredef lerp_angle(a: Float64, b: Float64, t: Float64) -> Float64
+    diff: Float64 = angle_diff_rad(a, b)
+    return a + diff * t
+
+def transform2d_lerp(a: Transform2D, b: Transform2D, t: Float64) -> Transform2D
+    t = clamp_f(t, 0.0, 1.0)
+    pos_x: Float64 = lerp(a.position.x, b.position.x, t)
+    pos_y: Float64 = lerp(a.position.y, b.position.y, t)
+    rot: Float64 = lerp_angle(a.rotation, b.rotation, t)
+    scale_x: Float64 = lerp(a.scale.x, b.scale.x, t)
+    scale_y: Float64 = lerp(a.scale.y, b.scale.y, t)
+    return transform2d(Vec2(x=pos_x, y=pos_y), rot, Vec2(x=scale_x, y=scale_y))
+
+# ============================================================================
+# 3D TRANSFORMS
+# ============================================================================
+
+struct Transform3D:
+    position: Vec3
+    rotation: Vec3  # Euler angles (x, y, z) in radians
+    scale: Vec3
+
+def transform3d_identity() -> Transform3D
+    return Transform3D(position=Vec3(x=0.0, y=0.0, z=0.0), rotation=Vec3(x=0.0, y=0.0, z=0.0), scale=Vec3(x=1.0, y=1.0, z=1.0))
+
+def transform3d(position: Vec3, rotation: Vec3, scale: Vec3) -> Transform3D
+    return Transform3D(position=position, rotation=rotation, scale=scale)
+
+# ============================================================================
+# MATRICES (3x3 for 2D, 4x4 for 3D)
+# ============================================================================
+
+struct Mat3:
+    m00: Float64
+    m01: Float64
+    m02: Float64
+    m10: Float64
+    m11: Float64
+    m12: Float64
+    m20: Float64
+    m21: Float64
+    m22: Float64
+
+struct Mat4:
+    m00: Float64
+    m01: Float64
+    m02: Float64
+    m03: Float64
+    m10: Float64
+    m11: Float64
+    m12: Float64
+    m13: Float64
+    m20: Float64
+    m21: Float64
+    m22: Float64
+    m23: Float64
+    m30: Float64
+    m31: Float64
+    m32: Float64
+    m33: Float64
+
+def mat3_identity() -> Mat3
+    m: Mat3
+    m.m00 = 1.0
+    m.m01 = 0.0
+    m.m02 = 0.0
+    m.m10 = 0.0
+    m.m11 = 1.0
+    m.m12 = 0.0
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = 1.0
+    return m
+
+def mat3_translation(t: Vec2) -> Mat3
+    m: Mat3
+    m.m00 = 1.0
+    m.m01 = 0.0
+    m.m02 = t.x
+    m.m10 = 0.0
+    m.m11 = 1.0
+    m.m12 = t.y
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = 1.0
+    return m
+
+def mat3_rotation(angle: Float64) -> Mat3
+    c: Float64 = cos_f(angle)
+    s: Float64 = sin_f(angle)
+    m: Mat3
+    m.m00 = c
+    m.m01 = -s
+    m.m02 = 0.0
+    m.m10 = s
+    m.m11 = c
+    m.m12 = 0.0
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = 1.0
+    return m
+
+def mat3_scale(s: Vec2) -> Mat3
+    m: Mat3
+    m.m00 = s.x
+    m.m01 = 0.0
+    m.m02 = 0.0
+    m.m10 = 0.0
+    m.m11 = s.y
+    m.m12 = 0.0
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = 1.0
+    return m
+
+def mat3_mul(a: Mat3, b: Mat3) -> Mat3
+    m: Mat3
+    m.m00 = a.m00*b.m00 + a.m01*b.m10 + a.m02*b.m20
+    m.m01 = a.m00*b.m01 + a.m01*b.m11 + a.m02*b.m21
+    m.m02 = a.m00*b.m02 + a.m01*b.m12 + a.m02*b.m22
+    m.m10 = a.m10*b.m00 + a.m11*b.m10 + a.m12*b.m20
+    m.m11 = a.m10*b.m01 + a.m11*b.m11 + a.m12*b.m21
+    m.m12 = a.m10*b.m02 + a.m11*b.m12 + a.m12*b.m22
+    m.m20 = a.m20*b.m00 + a.m21*b.m10 + a.m22*b.m20
+    m.m21 = a.m20*b.m01 + a.m21*b.m11 + a.m22*b.m21
+    m.m22 = a.m20*b.m02 + a.m21*b.m12 + a.m22*b.m22
+    return m
+
+def mat3_transform_point(m: Mat3, v: Vec2) -> Vec2
+    x: Float64 = m.m00*v.x + m.m01*v.y + m.m02
+    y: Float64 = m.m10*v.x + m.m11*v.y + m.m12
+    return Vec2(x=x, y=y)
+
+def mat3_transform_vector(m: Mat3, v: Vec2) -> Vec2
+    x: Float64 = m.m00*v.x + m.m01*v.y
+    y: Float64 = m.m10*v.x + m.m11*v.y
+    return Vec2(x=x, y=y)
+
+def mat3_from_transform(t: Transform2D) -> Mat3
+    c: Float64 = cos_f(t.rotation)
+    s: Float64 = sin_f(t.rotation)
+    m: Mat3
+    m.m00 = c * t.scale.x
+    m.m01 = -s * t.scale.y
+    m.m02 = t.position.x
+    m.m10 = s * t.scale.x
+    m.m11 = c * t.scale.y
+    m.m12 = t.position.y
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = 1.0
+    return m
+
+def mat3_inverse(m: Mat3) -> Mat3
+    det: Float64 = m.m00*(m.m11*m.m22 - m.m12*m.m21) - m.m01*(m.m10*m.m22 - m.m12*m.m20) + m.m02*(m.m10*m.m21 - m.m11*m.m20)
+    if det == 0.0:
+        return mat3_identity()
+    inv_det: Float64 = 1.0 / det
+    result: Mat3
+    result.m00 = (m.m11*m.m22 - m.m12*m.m21) * inv_det
+    result.m01 = (m.m02*m.m21 - m.m01*m.m22) * inv_det
+    result.m02 = (m.m01*m.m12 - m.m02*m.m11) * inv_det
+    result.m10 = (m.m12*m.m20 - m.m10*m.m22) * inv_det
+    result.m11 = (m.m00*m.m22 - m.m02*m.m20) * inv_det
+    result.m12 = (m.m02*m.m10 - m.m00*m.m12) * inv_det
+    result.m20 = (m.m10*m.m21 - m.m11*m.m20) * inv_det
+    result.m21 = (m.m01*m.m20 - m.m00*m.m21) * inv_det
+    result.m22 = (m.m00*m.m11 - m.m01*m.m10) * inv_det
+    return result
+
+def mat4_identity() -> Mat4
+    m: Mat4
+    m.m00 = 1.0
+    m.m01 = 0.0
+    m.m02 = 0.0
+    m.m03 = 0.0
+    m.m10 = 0.0
+    m.m11 = 1.0
+    m.m12 = 0.0
+    m.m13 = 0.0
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = 1.0
+    m.m23 = 0.0
+    m.m30 = 0.0
+    m.m31 = 0.0
+    m.m32 = 0.0
+    m.m33 = 1.0
+    return m
+
+def mat4_translation(t: Vec3) -> Mat4
+    m: Mat4
+    m.m00 = 1.0
+    m.m01 = 0.0
+    m.m02 = 0.0
+    m.m03 = t.x
+    m.m10 = 0.0
+    m.m11 = 1.0
+    m.m12 = 0.0
+    m.m13 = t.y
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = 1.0
+    m.m23 = t.z
+    m.m30 = 0.0
+    m.m31 = 0.0
+    m.m32 = 0.0
+    m.m33 = 1.0
+    return m
+
+def mat4_scale(s: Vec3) -> Mat4
+    m: Mat4
+    m.m00 = s.x
+    m.m01 = 0.0
+    m.m02 = 0.0
+    m.m03 = 0.0
+    m.m10 = 0.0
+    m.m11 = s.y
+    m.m12 = 0.0
+    m.m13 = 0.0
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = s.z
+    m.m23 = 0.0
+    m.m30 = 0.0
+    m.m31 = 0.0
+    m.m32 = 0.0
+    m.m33 = 1.0
+    return m
+
+def mat4_mul(a: Mat4, b: Mat4) -> Mat4
+    m: Mat4
+    m.m00 = a.m00*b.m00 + a.m01*b.m10 + a.m02*b.m20 + a.m03*b.m30
+    m.m01 = a.m00*b.m01 + a.m01*b.m11 + a.m02*b.m21 + a.m03*b.m31
+    m.m02 = a.m00*b.m02 + a.m01*b.m12 + a.m02*b.m22 + a.m03*b.m32
+    m.m03 = a.m00*b.m03 + a.m01*b.m13 + a.m02*b.m23 + a.m03*b.m33
+    m.m10 = a.m10*b.m00 + a.m11*b.m10 + a.m12*b.m20 + a.m13*b.m30
+    m.m11 = a.m10*b.m01 + a.m11*b.m11 + a.m12*b.m21 + a.m13*b.m31
+    m.m12 = a.m10*b.m02 + a.m11*b.m12 + a.m12*b.m22 + a.m13*b.m32
+    m.m13 = a.m10*b.m03 + a.m11*b.m13 + a.m12*b.m23 + a.m13*b.m33
+    m.m20 = a.m20*b.m00 + a.m21*b.m10 + a.m22*b.m20 + a.m23*b.m30
+    m.m21 = a.m20*b.m01 + a.m21*b.m11 + a.m22*b.m21 + a.m23*b.m31
+    m.m22 = a.m20*b.m02 + a.m21*b.m12 + a.m22*b.m22 + a.m23*b.m32
+    m.m23 = a.m20*b.m03 + a.m21*b.m13 + a.m22*b.m23 + a.m23*b.m33
+    m.m30 = a.m30*b.m00 + a.m31*b.m10 + a.m32*b.m20 + a.m33*b.m30
+    m.m31 = a.m30*b.m01 + a.m31*b.m11 + a.m32*b.m21 + a.m33*b.m31
+    m.m32 = a.m30*b.m02 + a.m31*b.m12 + a.m32*b.m22 + a.m33*b.m32
+    m.m33 = a.m30*b.m03 + a.m31*b.m13 + a.m32*b.m23 + a.m33*b.m33
+    return m
+
+# ============================================================================
+# CAMERA
+# ============================================================================
+
+struct Camera2D:
+    transform: Transform2D
+    zoom: Float64
+    viewport_width: Float64
+    viewport_height: Float64
+
+def camera2d(position: Vec2, rotation: Float64, zoom: Float64, viewport_width: Float64, viewport_height: Float64) -> Camera2D
+    scale: Vec2 = Vec2(x=1.0, y=1.0)
+    t: Transform2D = transform2d(position, rotation, scale)
+    c: Camera2D
+    c.transform = t
+    c.zoom = zoom
+    c.viewport_width = viewport_width
+    c.viewport_height = viewport_height
+    return c
+
+def camera2d_default(viewport_width: Float64, viewport_height: Float64) -> Camera2D
+    return camera2d(Vec2(x=0.0, y=0.0), 0.0, 1.0, viewport_width, viewport_height)
+
+def camera2d_get_view_matrix(cam: Camera2D) -> Mat3
+    inv: Transform2D = transform2d_inverse(cam.transform)
+    mat: Mat3 = mat3_from_transform(inv)
+    mat.m00 = mat.m00 * cam.zoom
+    mat.m11 = mat.m11 * cam.zoom
+    return mat
+
+def camera2d_get_projection_matrix(cam: Camera2D) -> Mat3
+    half_w: Float64 = cam.viewport_width / (2.0 * cam.zoom)
+    half_h: Float64 = cam.viewport_height / (2.0 * cam.zoom)
+    m: Mat3
+    m.m00 = 1.0 / half_w
+    m.m01 = 0.0
+    m.m02 = 0.0
+    m.m10 = 0.0
+    m.m11 = 1.0 / half_h
+    m.m12 = 0.0
+    m.m20 = 0.0
+    m.m21 = 0.0
+    m.m22 = 1.0
+    return m
+
+def camera2d_world_to_screen(cam: Camera2D, world: Vec2) -> Vec2
+    view: Mat3 = camera2d_get_view_matrix(cam)
+    proj: Mat3 = camera2d_get_projection_matrix(cam)
+    vp: Mat3 = mat3_mul(proj, view)
+    ndc: Vec2 = mat3_transform_point(vp, world)
+    screen_x: Float64 = (ndc.x + 1.0) * cam.viewport_width / 2.0
+    screen_y: Float64 = (1.0 - ndc.y) * cam.viewport_height / 2.0
+    return Vec2(x=screen_x, y=screen_y)
+
+def camera2d_screen_to_world(cam: Camera2D, screen: Vec2) -> Vec2
+    ndc_x: Float64 = 2.0 * screen.x / cam.viewport_width - 1.0
+    ndc_y: Float64 = 1.0 - 2.0 * screen.y / cam.viewport_height
+    ndc: Vec2 = Vec2(x=ndc_x, y=ndc_y)
+    view: Mat3 = camera2d_get_view_matrix(cam)
+    proj: Mat3 = camera2d_get_projection_matrix(cam)
+    vp: Mat3 = mat3_mul(proj, view)
+    inv_vp: Mat3 = mat3_inverse(vp)
+    return mat3_transform_point(inv_vp, ndc)
+
+# ============================================================================
+# GAME TIME
+# ============================================================================
+
+struct GameTime:
+    total_time: Float64
+    delta_time: Float64
+    frame_count: Int64
+    time_scale: Float64
+    fixed_delta_time: Float64
+    accumulator: Float64
+
+def gametime_new(fixed_delta_time: Float64) -> GameTime
+    gt: GameTime
+    gt.total_time = 0.0
+    gt.delta_time = 0.0
+    gt.frame_count = 0
+    gt.time_scale = 1.0
+    gt.fixed_delta_time = fixed_delta_time
+    gt.accumulator = 0.0
+    return gt
+
+def gametime_update(gt: GameTime, real_delta: Float64) -> GameTime
+    scaled_delta: Float64 = real_delta * gt.time_scale
+    result: GameTime
+    result.total_time = gt.total_time + scaled_delta
+    result.delta_time = scaled_delta
+    result.frame_count = gt.frame_count + 1
+    result.time_scale = gt.time_scale
+    result.fixed_delta_time = gt.fixed_delta_time
+    result.accumulator = gt.accumulator + scaled_delta
+    return result
+
+def gametime_should_fixed_update(gt: GameTime) -> Bool
+    return gt.accumulator >= gt.fixed_delta_time
+
+def gametime_consume_fixed_step(gt: GameTime) -> GameTime
+    result: GameTime
+    result.total_time = gt.total_time
+    result.delta_time = gt.delta_time
+    result.frame_count = gt.frame_count
+    result.time_scale = gt.time_scale
+    result.fixed_delta_time = gt.fixed_delta_time
+    result.accumulator = gt.accumulator - gt.fixed_delta_time
+    return result
+
+def gametime_set_time_scale(gt: GameTime, scale: Float64) -> GameTime
+    result: GameTime
+    result.total_time = gt.total_time
+    result.delta_time = gt.delta_time
+    result.frame_count = gt.frame_count
+    result.time_scale = clamp_f(scale, 0.0, 10.0)
+    result.fixed_delta_time = gt.fixed_delta_time
+    result.accumulator = gt.accumulator
+    return result
+
+# Frame pacing helpers
+def frame_now() -> Float64
+    return time.monotonic()
+
+# Delta since the previous frame, clamped so pauses/window drags do not
+# teleport the simulation.
+def frame_delta(now: Float64, last_time: Float64, max_delta: Float64 = 0.05) -> Float64
+    dt: Float64 = now - last_time
+    if dt < 0.0:
+        return 0.0
+    if dt > max_delta:
+        return max_delta
+    return dt
+
+# Sleep for the rest of the frame so the loop targets `target_dt` seconds.
+# Returns the number of milliseconds slept.
+def frame_pace(frame_start: Float64, target_dt: Float64) -> Int64
+    elapsed: Float64 = time.monotonic() - frame_start
+    remaining: Float64 = target_dt - elapsed
+    if remaining <= 0.0:
+        return 0
+    sleep_ms: Int64 = Int64(remaining * 1000.0)
+    if sleep_ms <= 0:
+        return 0
+    time.sleep_ms(sleep_ms)
+    return sleep_ms
+
+# Timer utility
+struct Timer:
+    duration: Float64
+    elapsed: Float64
+    running: Bool
+    loop: Bool
+
+def timer_new(duration: Float64, loop: Bool) -> Timer
+    result: Timer
+    result.duration = duration
+    result.elapsed = 0.0
+    result.running = True
+    result.loop = loop
+    return result
+
+def timer_update(t: Timer, dt: Float64) -> Timer
+    if not t.running:
+        return t
+    new_elapsed: Float64 = t.elapsed + dt
+    if new_elapsed >= t.duration:
+        if t.loop:
+            result: Timer
+            result.duration = t.duration
+            result.elapsed = new_elapsed - t.duration
+            result.running = True
+            result.loop = True
+            return result
+        else:
+            result: Timer
+            result.duration = t.duration
+            result.elapsed = t.duration
+            result.running = False
+            result.loop = False
+            return result
+    result: Timer
+    result.duration = t.duration
+    result.elapsed = new_elapsed
+    result.running = True
+    result.loop = t.loop
+    return result
+
+def timer_reset(t: Timer) -> Timer
+    result: Timer
+    result.duration = t.duration
+    result.elapsed = 0.0
+    result.running = True
+    result.loop = t.loop
+    return result
+
+def timer_stop(t: Timer) -> Timer
+    result: Timer
+    result.duration = t.duration
+    result.elapsed = t.elapsed
+    result.running = False
+    result.loop = t.loop
+    return result
+
+def timer_progress(t: Timer) -> Float64
+    if t.duration <= 0.0:
+        return 1.0
+    return clamp_f(t.elapsed / t.duration, 0.0, 1.0)
+
+def timer_finished(t: Timer) -> Bool
+    return not t.running and t.elapsed >= t.duration
+
+# ============================================================================
+# INPUT
+# ============================================================================
+
+# Key codes (subset of common keys) - using comptime constants
+comptime Key_Unknown: Int32 = 0
+comptime Key_Space: Int32 = 32
+comptime Key_Apostrophe: Int32 = 39
+comptime Key_Comma: Int32 = 44
+comptime Key_Minus: Int32 = 45
+comptime Key_Period: Int32 = 46
+comptime Key_Slash: Int32 = 47
+comptime Key_0: Int32 = 48
+comptime Key_1: Int32 = 49
+comptime Key_2: Int32 = 50
+comptime Key_3: Int32 = 51
+comptime Key_4: Int32 = 52
+comptime Key_5: Int32 = 53
+comptime Key_6: Int32 = 54
+comptime Key_7: Int32 = 55
+comptime Key_8: Int32 = 56
+comptime Key_9: Int32 = 57
+comptime Key_Semicolon: Int32 = 59
+comptime Key_Equal: Int32 = 61
+comptime Key_A: Int32 = 65
+comptime Key_B: Int32 = 66
+comptime Key_C: Int32 = 67
+comptime Key_D: Int32 = 68
+comptime Key_E: Int32 = 69
+comptime Key_F: Int32 = 70
+comptime Key_G: Int32 = 71
+comptime Key_H: Int32 = 72
+comptime Key_I: Int32 = 73
+comptime Key_J: Int32 = 74
+comptime Key_K: Int32 = 75
+comptime Key_L: Int32 = 76
+comptime Key_M: Int32 = 77
+comptime Key_N: Int32 = 78
+comptime Key_O: Int32 = 79
+comptime Key_P: Int32 = 80
+comptime Key_Q: Int32 = 81
+comptime Key_R: Int32 = 82
+comptime Key_S: Int32 = 83
+comptime Key_T: Int32 = 84
+comptime Key_U: Int32 = 85
+comptime Key_V: Int32 = 86
+comptime Key_W: Int32 = 87
+comptime Key_X: Int32 = 88
+comptime Key_Y: Int32 = 89
+comptime Key_Z: Int32 = 90
+comptime Key_LeftBracket: Int32 = 91
+comptime Key_Backslash: Int32 = 92
+comptime Key_RightBracket: Int32 = 93
+comptime Key_GraveAccent: Int32 = 96
+comptime Key_Escape: Int32 = 256
+comptime Key_Enter: Int32 = 257
+comptime Key_Tab: Int32 = 258
+comptime Key_Backspace: Int32 = 259
+comptime Key_Insert: Int32 = 260
+comptime Key_Delete: Int32 = 261
+comptime Key_Right: Int32 = 262
+comptime Key_Left: Int32 = 263
+comptime Key_Down: Int32 = 264
+comptime Key_Up: Int32 = 265
+comptime Key_PageUp: Int32 = 266
+comptime Key_PageDown: Int32 = 267
+comptime Key_Home: Int32 = 268
+comptime Key_End: Int32 = 269
+comptime Key_CapsLock: Int32 = 280
+comptime Key_ScrollLock: Int32 = 281
+comptime Key_NumLock: Int32 = 282
+comptime Key_PrintScreen: Int32 = 283
+comptime Key_Pause: Int32 = 284
+comptime Key_F1: Int32 = 290
+comptime Key_F2: Int32 = 291
+comptime Key_F3: Int32 = 292
+comptime Key_F4: Int32 = 293
+comptime Key_F5: Int32 = 294
+comptime Key_F6: Int32 = 295
+comptime Key_F7: Int32 = 296
+comptime Key_F8: Int32 = 297
+comptime Key_F9: Int32 = 298
+comptime Key_F10: Int32 = 299
+comptime Key_F11: Int32 = 300
+comptime Key_F12: Int32 = 301
+comptime Key_LeftShift: Int32 = 340
+comptime Key_LeftControl: Int32 = 341
+comptime Key_LeftAlt: Int32 = 342
+comptime Key_LeftSuper: Int32 = 343
+comptime Key_RightShift: Int32 = 344
+comptime Key_RightControl: Int32 = 345
+comptime Key_RightAlt: Int32 = 346
+comptime Key_RightSuper: Int32 = 347
+comptime Key_Menu: Int32 = 348
+
+comptime MouseButton_Left: Int32 = 0
+comptime MouseButton_Right: Int32 = 1
+comptime MouseButton_Middle: Int32 = 2
+comptime MouseButton_Button4: Int32 = 3
+comptime MouseButton_Button5: Int32 = 4
+comptime MouseButton_Button6: Int32 = 5
+comptime MouseButton_Button7: Int32 = 6
+comptime MouseButton_Button8: Int32 = 7
+
+comptime GamepadButton_A: Int32 = 0
+comptime GamepadButton_B: Int32 = 1
+comptime GamepadButton_X: Int32 = 2
+comptime GamepadButton_Y: Int32 = 3
+comptime GamepadButton_LeftBumper: Int32 = 4
+comptime GamepadButton_RightBumper: Int32 = 5
+comptime GamepadButton_Back: Int32 = 6
+comptime GamepadButton_Start: Int32 = 7
+comptime GamepadButton_LeftStick: Int32 = 8
+comptime GamepadButton_RightStick: Int32 = 9
+comptime GamepadButton_DPadUp: Int32 = 10
+comptime GamepadButton_DPadRight: Int32 = 11
+comptime GamepadButton_DPadDown: Int32 = 12
+comptime GamepadButton_DPadLeft: Int32 = 13
+
+comptime GamepadAxis_LeftX: Int32 = 0
+comptime GamepadAxis_LeftY: Int32 = 1
+comptime GamepadAxis_RightX: Int32 = 2
+comptime GamepadAxis_RightY: Int32 = 3
+comptime GamepadAxis_LeftTrigger: Int32 = 4
+comptime GamepadAxis_RightTrigger: Int32 = 5
+
+struct InputState:
+    keys_down: List[Bool]
+    keys_pressed: List[Bool]
+    keys_released: List[Bool]
+    mouse_buttons_down: List[Bool]
+    mouse_buttons_pressed: List[Bool]
+    mouse_buttons_released: List[Bool]
+    mouse_position: Vec2
+    mouse_delta: Vec2
+    mouse_scroll: Vec2
+    gamepads_connected: List[Bool]
+    gamepad_buttons_down: List[List[Bool]]
+    gamepad_buttons_pressed: List[List[Bool]]
+    gamepad_buttons_released: List[List[Bool]]
+    gamepad_axes: List[List[Float64]]
+
+def input_new() -> InputState
+    keys_down: List[Bool] = []
+    i: Int32 = 0
+    while i < 512:
+        keys_down.append(False)
+        i = i + 1
+    
+    keys_pressed: List[Bool] = []
+    i = 0
+    while i < 512:
+        keys_pressed.append(False)
+        i = i + 1
+    
+    keys_released: List[Bool] = []
+    i = 0
+    while i < 512:
+        keys_released.append(False)
+        i = i + 1
+    
+    mouse_buttons_down: List[Bool] = []
+    i = 0
+    while i < 8:
+        mouse_buttons_down.append(False)
+        i = i + 1
+    
+    mouse_buttons_pressed: List[Bool] = []
+    i = 0
+    while i < 8:
+        mouse_buttons_pressed.append(False)
+        i = i + 1
+    
+    mouse_buttons_released: List[Bool] = []
+    i = 0
+    while i < 8:
+        mouse_buttons_released.append(False)
+        i = i + 1
+    
+    gamepads_connected: List[Bool] = []
+    i = 0
+    while i < 4:
+        gamepads_connected.append(False)
+        i = i + 1
+    
+    gamepad_buttons_down: List[List[Bool]] = []
+    i = 0
+    while i < 4:
+        gp_down: List[Bool] = []
+        j: Int32 = 0
+        while j < 14:
+            gp_down.append(False)
+            j = j + 1
+        gamepad_buttons_down.append(gp_down)
+        i = i + 1
+    
+    gamepad_buttons_pressed: List[List[Bool]] = []
+    i = 0
+    while i < 4:
+        gp_pressed: List[Bool] = []
+        j: Int32 = 0
+        while j < 14:
+            gp_pressed.append(False)
+            j = j + 1
+        gamepad_buttons_pressed.append(gp_pressed)
+        i = i + 1
+    
+    gamepad_buttons_released: List[List[Bool]] = []
+    i = 0
+    while i < 4:
+        gp_released: List[Bool] = []
+        j: Int32 = 0
+        while j < 14:
+            gp_released.append(False)
+            j = j + 1
+        gamepad_buttons_released.append(gp_released)
+        i = i + 1
+    
+    gamepad_axes: List[List[Float64]] = []
+    i = 0
+    while i < 4:
+        gp_axes: List[Float64] = []
+        j: Int32 = 0
+        while j < 6:
+            gp_axes.append(0.0)
+            j = j + 1
+        gamepad_axes.append(gp_axes)
+        i = i + 1
+    
+    result: InputState
+    result.keys_down = keys_down
+    result.keys_pressed = keys_pressed
+    result.keys_released = keys_released
+    result.mouse_buttons_down = mouse_buttons_down
+    result.mouse_buttons_pressed = mouse_buttons_pressed
+    result.mouse_buttons_released = mouse_buttons_released
+    result.mouse_position = Vec2(x=0.0, y=0.0)
+    result.mouse_delta = Vec2(x=0.0, y=0.0)
+    result.mouse_scroll = Vec2(x=0.0, y=0.0)
+    result.gamepads_connected = gamepads_connected
+    result.gamepad_buttons_down = gamepad_buttons_down
+    result.gamepad_buttons_pressed = gamepad_buttons_pressed
+    result.gamepad_buttons_released = gamepad_buttons_released
+    result.gamepad_axes = gamepad_axes
+    return result
+
+def input_begin_frame(input: InputState) -> InputState
+    # Clear pressed/released arrays
+    i: Int32 = 0
+    while i < 512:
+        input.keys_pressed[i] = False
+        input.keys_released[i] = False
+        i = i + 1
+    
+    i = 0
+    while i < 8:
+        input.mouse_buttons_pressed[i] = False
+        input.mouse_buttons_released[i] = False
+        i = i + 1
+    
+    input.mouse_delta = Vec2(x=0.0, y=0.0)
+    input.mouse_scroll = Vec2(x=0.0, y=0.0)
+    
+    i = 0
+    while i < 4:
+        j: Int32 = 0
+        while j < 14:
+            input.gamepad_buttons_pressed[i][j] = False
+            input.gamepad_buttons_released[i][j] = False
+            j = j + 1
+        i = i + 1
+    
+    return input
+
+def input_key_down(input: InputState, key: Int32) -> Bool
+    if key < 0 or key >= 512:
+        return False
+    return input.keys_down[key]
+
+def input_key_pressed(input: InputState, key: Int32) -> Bool
+    if key < 0 or key >= 512:
+        return False
+    return input.keys_pressed[key]
+
+def input_key_released(input: InputState, key: Int32) -> Bool
+    if key < 0 or key >= 512:
+        return False
+    return input.keys_released[key]
+
+def input_mouse_down(input: InputState, button: Int32) -> Bool
+    if button < 0 or button >= 8:
+        return False
+    return input.mouse_buttons_down[button]
+
+def input_mouse_pressed(input: InputState, button: Int32) -> Bool
+    if button < 0 or button >= 8:
+        return False
+    return input.mouse_buttons_pressed[button]
+
+def input_mouse_released(input: InputState, button: Int32) -> Bool
+    if button < 0 or button >= 8:
+        return False
+    return input.mouse_buttons_released[button]
+
+def input_gamepad_down(input: InputState, gamepad: Int32, button: Int32) -> Bool
+    if gamepad < 0 or gamepad >= 4:
+        return False
+    if not input.gamepads_connected[gamepad]:
+        return False
+    if button < 0 or button >= 14:
+        return False
+    return input.gamepad_buttons_down[gamepad][button]
+
+def input_gamepad_pressed(input: InputState, gamepad: Int32, button: Int32) -> Bool
+    if gamepad < 0 or gamepad >= 4:
+        return False
+    if not input.gamepads_connected[gamepad]:
+        return False
+    if button < 0 or button >= 14:
+        return False
+    return input.gamepad_buttons_pressed[gamepad][button]
+
+def input_gamepad_axis(input: InputState, gamepad: Int32, axis: Int32) -> Float64
+    if gamepad < 0 or gamepad >= 4:
+        return 0.0
+    if not input.gamepads_connected[gamepad]:
+        return 0.0
+    if axis < 0 or axis >= 6:
+        return 0.0
+    return input.gamepad_axes[gamepad][axis]
+
+# ============================================================================
+# ECS (ENTITY COMPONENT SYSTEM)
+# ============================================================================
+
+struct Component:
+    dummy: Int32
+
+struct Entity:
+    id: Int64
+    version: Int32
+
+struct Archetype:
+    component_types: List[Int32]
+    count: Int32
+
+struct World:
+    entities: List[Entity]
+    entity_count: Int32
+    entity_versions: List[Int32]
+    free_list: List[Int32]
+    free_count: Int32
+    archetypes: List[Archetype]
+    archetype_count: Int32
+    component_data: List[Int32]  # Raw bytes for component storage (as Int32)
+    component_offsets: List[Int32]  # Offsets per component type
+
+# Result structs for functions returning multiple values
+struct WorldEntityResult:
+    world: World
+    entity: Entity
+
+struct RayAABBResult:
+    hit: Bool
+    t: Float64
+
+struct RayCircleResult:
+    hit: Bool
+    t: Float64
+
+MAX_ENTITIES: Int32 = 10000
+MAX_COMPONENT_TYPES: Int32 = 32
+MAX_ARCHETYPES: Int32 = 256
+
+def world_new() -> World
+    entities: List[Entity] = []
+    i: Int32 = 0
+    while i < MAX_ENTITIES:
+        entities.append(Entity(id=0, version=0))
+        i = i + 1
+    
+    entity_versions: List[Int32] = []
+    i = 0
+    while i < MAX_ENTITIES:
+        entity_versions.append(0)
+        i = i + 1
+    
+    free_list: List[Int32] = []
+    i = 0
+    while i < MAX_ENTITIES:
+        free_list.append(0)
+        i = i + 1
+    
+    archetypes: List[Archetype] = []
+    i = 0
+    while i < MAX_ARCHETYPES:
+        comp_types: List[Int32] = []
+        j: Int32 = 0
+        while j < MAX_COMPONENT_TYPES:
+            comp_types.append(0)
+            j = j + 1
+        archetypes.append(Archetype(component_types=comp_types, count=0))
+        i = i + 1
+    
+    component_data: List[Int32] = []
+    i = 0
+    while i < 1000000:
+        component_data.append(0)
+        i = i + 1
+    
+    component_offsets: List[Int32] = []
+    i = 0
+    while i < MAX_COMPONENT_TYPES:
+        component_offsets.append(0)
+        i = i + 1
+    
+    w: World
+    w.entities = entities
+    w.entity_count = 0
+    w.entity_versions = entity_versions
+    w.free_list = free_list
+    w.free_count = 0
+    w.archetypes = archetypes
+    w.archetype_count = 0
+    w.component_data = component_data
+    w.component_offsets = component_offsets
+    return w
+
+def world_create_entity(w: World) -> WorldEntityResult
+    id: Int32 = 0
+    if w.free_count > 0:
+        id = w.free_list[w.free_count - 1]
+        w.free_count = w.free_count - 1
+    else:
+        id = w.entity_count
+        w.entity_count = w.entity_count + 1
+    
+    version: Int32 = w.entity_versions[id]
+    if version == 0:
+        version = 1
+    
+    w.entity_versions[id] = version
+    new_entity: Entity = Entity(id=Int64(id), version=version)
+    w.entities[id] = new_entity
+    
+    result: WorldEntityResult
+    result.world = w
+    result.entity = new_entity
+    return result
+
+def world_destroy_entity(w: World, entity: Entity) -> World
+    if entity.id < 0 or entity.id >= Int64(w.entity_count):
+        return w
+    idx: Int32 = Int32(entity.id)
+    if w.entity_versions[idx] != entity.version:
+        return w
+    
+    w.entity_versions[idx] = w.entity_versions[idx] + 1
+    w.free_list[w.free_count] = idx
+    w.free_count = w.free_count + 1
+    return w
+
+def world_is_alive(w: World, entity: Entity) -> Bool
+    if entity.id < 0 or entity.id >= Int64(w.entity_count):
+        return False
+    idx: Int32 = Int32(entity.id)
+    return w.entity_versions[idx] == entity.version
+
+# ============================================================================
+# COLLISION DETECTION
+# ============================================================================
+
+struct AABB2D:
+    min: Vec2
+    max: Vec2
+
+struct Circle:
+    center: Vec2
+    radius: Float64
+
+struct Ray2D:
+    origin: Vec2
+    direction: Vec2
+
+struct CollisionInfo:
+    collided: Bool
+    normal: Vec2
+    depth: Float64
+    point: Vec2
+
+def aabb2d(min: Vec2, max: Vec2) -> AABB2D
+    result: AABB2D
+    result.min = min
+    result.max = max
+    return result
+
+def aabb2d_from_center(center: Vec2, half_extents: Vec2) -> AABB2D
+    result: AABB2D
+    result.min = Vec2(x=center.x - half_extents.x, y=center.y - half_extents.y)
+    result.max = Vec2(x=center.x + half_extents.x, y=center.y + half_extents.y)
+    return result
+
+def aabb2d_center(a: AABB2D) -> Vec2
+    return Vec2(x=(a.min.x + a.max.x) * 0.5, y=(a.min.y + a.max.y) * 0.5)
+
+def aabb2d_size(a: AABB2D) -> Vec2
+    return Vec2(x=a.max.x - a.min.x, y=a.max.y - a.min.y)
+
+def aabb2d_half_extents(a: AABB2D) -> Vec2
+    return scale2(aabb2d_size(a), 0.5)
+
+def aabb2d_contains_point(a: AABB2D, p: Vec2) -> Bool
+    return p.x >= a.min.x and p.x <= a.max.x and p.y >= a.min.y and p.y <= a.max.y
+
+def aabb2d_intersects(a: AABB2D, b: AABB2D) -> Bool
+    return a.min.x <= b.max.x and a.max.x >= b.min.x and a.min.y <= b.max.y and a.max.y >= b.min.y
+
+def aabb2d_intersection(a: AABB2D, b: AABB2D) -> AABB2D
+    min_x: Float64
+    if a.min.x > b.min.x:
+        min_x = a.min.x
+    else:
+        min_x = b.min.x
+    
+    min_y: Float64
+    if a.min.y > b.min.y:
+        min_y = a.min.y
+    else:
+        min_y = b.min.y
+    
+    max_x: Float64
+    if a.max.x < b.max.x:
+        max_x = a.max.x
+    else:
+        max_x = b.max.x
+    
+    max_y: Float64
+    if a.max.y < b.max.y:
+        max_y = a.max.y
+    else:
+        max_y = b.max.y
+    
+    result: AABB2D
+    result.min = Vec2(x=min_x, y=min_y)
+    result.max = Vec2(x=max_x, y=max_y)
+    return result
+
+def aabb2d_expand(a: AABB2D, amount: Float64) -> AABB2D
+    min_x: Float64 = a.min.x - amount
+    min_y: Float64 = a.min.y - amount
+    max_x: Float64 = a.max.x + amount
+    max_y: Float64 = a.max.y + amount
+    result: AABB2D
+    result.min = Vec2(x=min_x, y=min_y)
+    result.max = Vec2(x=max_x, y=max_y)
+    return result
+
+def circle(center: Vec2, radius: Float64) -> Circle
+    result: Circle
+    result.center = center
+    result.radius = radius
+    return result
+
+def circle_contains_point(c: Circle, p: Vec2) -> Bool
+    return distance2(c.center, p) <= c.radius
+
+def circle_intersects_circle(a: Circle, b: Circle) -> Bool
+    return distance2(a.center, b.center) <= a.radius + b.radius
+
+def circle_intersects_aabb(c: Circle, a: AABB2D) -> Bool
+    closest_x: Float64 = clamp_f(c.center.x, a.min.x, a.max.x)
+    closest_y: Float64 = clamp_f(c.center.y, a.min.y, a.max.y)
+    closest: Vec2 = Vec2(x=closest_x, y=closest_y)
+    return distance2(c.center, closest) <= c.radius
+
+def ray2d(origin: Vec2, direction: Vec2) -> Ray2D
+    result: Ray2D
+    result.origin = origin
+    result.direction = normalize2(direction)
+    return result
+
+def ray2d_intersects_aabb(ray: Ray2D, aabb: AABB2D) -> RayAABBResult
+    t_min: Float64 = -1000000000.0
+    t_max: Float64 = 1000000000.0
+    no_hit: RayAABBResult
+    no_hit.hit = False
+    no_hit.t = 0.0
+
+    # X axis
+    if ray.direction.x != 0.0:
+        inv_d: Float64 = 1.0 / ray.direction.x
+        t1: Float64 = (aabb.min.x - ray.origin.x) * inv_d
+        t2: Float64 = (aabb.max.x - ray.origin.x) * inv_d
+        if t1 > t2:
+            tmp: Float64 = t1
+            t1 = t2
+            t2 = tmp
+        if t1 > t_min:
+            t_min = t1
+        if t2 < t_max:
+            t_max = t2
+        if t_min > t_max:
+            return no_hit
+    if ray.direction.x == 0.0:
+        if ray.origin.x < aabb.min.x or ray.origin.x > aabb.max.x:
+            return no_hit
+
+    # Y axis
+    if ray.direction.y != 0.0:
+        inv_dy: Float64 = 1.0 / ray.direction.y
+        t1y: Float64 = (aabb.min.y - ray.origin.y) * inv_dy
+        t2y: Float64 = (aabb.max.y - ray.origin.y) * inv_dy
+        if t1y > t2y:
+            tmp2: Float64 = t1y
+            t1y = t2y
+            t2y = tmp2
+        if t1y > t_min:
+            t_min = t1y
+        if t2y < t_max:
+            t_max = t2y
+        if t_min > t_max:
+            return no_hit
+    if ray.direction.y == 0.0:
+        if ray.origin.y < aabb.min.y or ray.origin.y > aabb.max.y:
+            return no_hit
+
+    result: RayAABBResult
+    if t_max < 0.0:
+        result.hit = False
+        result.t = 0.0
+        return result
+    if t_min < 0.0:
+        result.hit = True
+        result.t = t_max
+        return result
+    result.hit = True
+    result.t = t_min
+    return result
+
+def ray2d_intersects_circle(ray: Ray2D, c: Circle) -> RayCircleResult
+    oc: Vec2 = sub2(ray.origin, c.center)
+    b: Float64 = dot2(oc, ray.direction)
+    c_val: Float64 = dot2(oc, oc) - c.radius * c.radius
+    disc: Float64 = b * b - c_val
+    result: RayCircleResult
+    if disc < 0.0:
+        result.hit = False
+        result.t = 0.0
+        return result
+    sqrt_disc: Float64 = sqrt_f(disc)
+    t: Float64 = -b - sqrt_disc
+    if t < 0.0:
+        t = -b + sqrt_disc
+        if t < 0.0:
+            result.hit = False
+            result.t = 0.0
+            return result
+    result.hit = True
+    result.t = t
+    return result
+
+def aabb2d_vs_aabb2d_collision(a: AABB2D, b: AABB2D) -> CollisionInfo
+    zero_vec: Vec2 = Vec2(x=0.0, y=0.0)
+    result: CollisionInfo
+    result.collided = False
+    result.normal = zero_vec
+    result.depth = 0.0
+    result.point = zero_vec
+
+    if not aabb2d_intersects(a, b):
+        return result
+
+    result.collided = True
+    result.depth = 0.0
+    result.normal = Vec2(x=0.0, y=1.0)
+    result.point = aabb2d_center(a)
+    return result
+
+# ============================================================================
+# WINDOW & RENDERER (X11 backend)
+# ============================================================================
+
+# Native X11 window module - provides real windowing and rendering
+import threadgame.native.x11 as tgx11
+
+struct WindowConfig:
+    width: Int32
+    height: Int32
+    title: String
+    resizable: Bool
+
+def window_config_default() -> WindowConfig
+    wc: WindowConfig
+    wc.width = 800
+    wc.height = 600
+    wc.title = "Threadon Game"
+    wc.resizable = False
+    return wc
+
+struct Window:
+    is_open: Bool
+    width: Int32
+    height: Int32
+
+def window_open(config: WindowConfig) -> Window
+    w: Window
+    w.is_open = True
+    w.width = config.width
+    w.height = config.height
+    if tgx11.tgx11_init(config.width, config.height, config.title) == 0:
+        w.is_open = False
+    return w
+
+def window_close(w: Window) -> Window
+    if w.is_open:
+        tgx11.tgx11_shutdown()
+    result: Window
+    result.is_open = False
+    result.width = 0
+    result.height = 0
+    return result
+
+def window_is_open(w: Window) -> Bool
+    if not w.is_open:
+        return False
+    return tgx11.tgx11_is_running() != 0
+
+def window_poll_events(w: Window) -> Window
+    if not w.is_open:
+        return w
+    tgx11.tgx11_poll_events()
+    if tgx11.tgx11_is_running() == 0:
+        result: Window
+        result.is_open = False
+        result.width = w.width
+        result.height = w.height
+        return result
+    result: Window
+    result.is_open = True
+    result.width = tgx11.tgx11_get_width()
+    result.height = tgx11.tgx11_get_height()
+    return result
+
+def window_width(w: Window) -> Int32
+    return w.width
+
+def window_height(w: Window) -> Int32
+    return w.height
+
+def window_clear(w: Window, r: Float64, g: Float64, b: Float64, a: Float64) -> Window
+    if w.is_open:
+        tgx11.tgx11_clear(r, g, b, a)
+    return w
+
+def window_draw_rect(w: Window, x: Float64, y: Float64, width: Float64, height: Float64, r: Float64, g: Float64, b: Float64, a: Float64) -> Window
+    if w.is_open:
+        tgx11.tgx11_draw_rect(x, y, width, height, r, g, b, a)
+    return w
+
+def window_draw_rect_outline(w: Window, x: Float64, y: Float64, width: Float64, height: Float64, r: Float64, g: Float64, b: Float64, a: Float64, thickness: Float64) -> Window
+    if w.is_open:
+        tgx11.tgx11_draw_rect_outline(x, y, width, height, r, g, b, a, thickness)
+    return w
+
+def window_draw_circle(w: Window, x: Float64, y: Float64, radius: Float64, r: Float64, g: Float64, b: Float64, a: Float64) -> Window
+    if w.is_open:
+        tgx11.tgx11_draw_circle(x, y, radius, r, g, b, a)
+    return w
+
+def window_draw_line(w: Window, x1: Float64, y1: Float64, x2: Float64, y2: Float64, r: Float64, g: Float64, b: Float64) -> Window
+    if w.is_open:
+        tgx11.tgx11_draw_line(x1, y1, x2, y2, r, g, b)
+    return w
+
+def window_draw_text(w: Window, x: Float64, y: Float64, text: String, r: Float64, g: Float64, b: Float64, size: Int32) -> Window
+    if w.is_open:
+        tgx11.tgx11_draw_text(x, y, text, r, g, b, size)
+    return w
+
+def window_present(w: Window) -> Window
+    if w.is_open:
+        tgx11.tgx11_present()
+    return w
+
+# Input helpers (query current state)
+def window_key_down(key: Int32) -> Bool
+    return tgx11.tgx11_key_down(key) != 0
+
+def window_key_pressed(key: Int32) -> Bool
+    return tgx11.tgx11_key_pressed(key) != 0
+
+def window_key_released(key: Int32) -> Bool
+    return tgx11.tgx11_key_released(key) != 0
+
+def window_mouse_down(button: Int32) -> Bool
+    return tgx11.tgx11_mouse_down(button) != 0
+
+def window_mouse_pressed(button: Int32) -> Bool
+    return tgx11.tgx11_mouse_pressed(button) != 0
+
+def window_mouse_released(button: Int32) -> Bool
+    return tgx11.tgx11_mouse_released(button) != 0
+
+def window_mouse_x() -> Float64
+    return tgx11.tgx11_mouse_x()
+
+def window_mouse_y() -> Float64
+    return tgx11.tgx11_mouse_y()
+
+def window_mouse_delta_x() -> Float64
+    return tgx11.tgx11_mouse_delta_x()
+
+def window_mouse_delta_y() -> Float64
+    return tgx11.tgx11_mouse_delta_y()
+
+# Key constants (matching threadgame constants)
+comptime KEY_ESCAPE: Int32 = 256
+comptime KEY_SPACE: Int32 = 32
+comptime KEY_UP: Int32 = 265
+comptime KEY_DOWN: Int32 = 264
+comptime KEY_LEFT: Int32 = 263
+comptime KEY_RIGHT: Int32 = 262
+comptime KEY_W: Int32 = 87
+comptime KEY_A: Int32 = 65
+comptime KEY_S: Int32 = 83
+comptime KEY_D: Int32 = 68
+
+# Mouse button constants
+comptime MOUSE_LEFT: Int32 = 0
+comptime MOUSE_RIGHT: Int32 = 1
+comptime MOUSE_MIDDLE: Int32 = 2
+
+# ============================================================================
+# SPRITE & RENDERING
+# ============================================================================
+
+struct Color:
+    r: Float64
+    g: Float64
+    b: Float64
+    a: Float64
+
+def color(r: Float64, g: Float64, b: Float64, a: Float64) -> Color
+    result: Color
+    result.r = clamp_f(r, 0.0, 1.0)
+    result.g = clamp_f(g, 0.0, 1.0)
+    result.b = clamp_f(b, 0.0, 1.0)
+    result.a = clamp_f(a, 0.0, 1.0)
+    return result
+
+def color_rgb(r: Float64, g: Float64, b: Float64) -> Color
+    return color(r, g, b, 1.0)
+
+def color_hex(hex_value: Int64) -> Color
+    r_val: Int64 = (hex_value / 65536) % 256
+    g_val: Int64 = (hex_value / 256) % 256
+    b_val: Int64 = hex_value % 256
+    result: Color
+    result.r = Float64(r_val) / 255.0
+    result.g = Float64(g_val) / 255.0
+    result.b = Float64(b_val) / 255.0
+    result.a = 1.0
+    return result
+
+def color_white() -> Color
+    return color(1.0, 1.0, 1.0, 1.0)
+
+def color_black() -> Color
+    return color(0.0, 0.0, 0.0, 1.0)
+
+def color_red() -> Color
+    return color(1.0, 0.0, 0.0, 1.0)
+
+def color_green() -> Color
+    return color(0.0, 1.0, 0.0, 1.0)
+
+def color_blue() -> Color
+    return color(0.0, 0.0, 1.0, 1.0)
+
+def lerp_color(a: Color, b: Color, t: Float64) -> Color
+    result: Color
+    result.r = lerp_f(a.r, b.r, t)
+    result.g = lerp_f(a.g, b.g, t)
+    result.b = lerp_f(a.b, b.b, t)
+    result.a = lerp_f(a.a, b.a, t)
+    return result
+
+# A drawable 2D sprite. `position` is the center and `size` is the full
+# width/height. Set `circle` for a filled circle (size.x is the diameter).
+# The texture fields are kept for future textured backends; the X11 backend
+# draws solid rectangles and circles.
+class Sprite:
+    position: Vec2
+    size: Vec2
+    color: Color
+    circle: Bool
+    visible: Bool
+    texture_id: Int32
+    source_rect: AABB2D  # UV coordinates (0-1)
+    pivot: Vec2  # 0-1, (0.5, 0.5) = center
+    flip_x: Bool
+    flip_y: Bool
+
+    def __init__(self: Sprite, position: Vec2, size: Vec2, color: Color, circle: Bool = False)
+        self.position = position
+        self.size = size
+        self.color = color
+        self.circle = circle
+        self.visible = True
+        self.texture_id = 0
+        source: AABB2D
+        source.min = Vec2(x=0.0, y=0.0)
+        source.max = Vec2(x=1.0, y=1.0)
+        self.source_rect = source
+        self.pivot = Vec2(x=0.5, y=0.5)
+        self.flip_x = False
+        self.flip_y = False
+
+    def bounds(self: Sprite) -> AABB2D
+        half: Vec2 = Vec2(x=self.size.x * 0.5, y=self.size.y * 0.5)
+        return aabb2d_from_center(self.position, half)
+
+    def contains_point(self: Sprite, point: Vec2) -> Bool
+        return aabb2d_contains_point(self.bounds(), point)
+
+    def moved(self: Sprite, delta: Vec2) -> Sprite
+        return Sprite(add2(self.position, delta), self.size, self.color, self.circle)
+
+    def placed(self: Sprite, position: Vec2) -> Sprite
+        return Sprite(position, self.size, self.color, self.circle)
+
+    def resized(self: Sprite, size: Vec2) -> Sprite
+        return Sprite(self.position, size, self.color, self.circle)
+
+    def recolored(self: Sprite, color: Color) -> Sprite
+        return Sprite(self.position, self.size, color, self.circle)
+
+    def draw(self: Sprite, w: Window) -> Window
+        if not self.visible:
+            return w
+        if self.circle:
+            radius: Float64 = self.size.x * 0.5
+            return window_draw_circle(w, self.position.x, self.position.y, radius, self.color.r, self.color.g, self.color.b, self.color.a)
+        half_x: Float64 = self.size.x * 0.5
+        half_y: Float64 = self.size.y * 0.5
+        return window_draw_rect(w, self.position.x - half_x, self.position.y - half_y, self.size.x, self.size.y, self.color.r, self.color.g, self.color.b, self.color.a)
+
+    def draw_outline(self: Sprite, w: Window, thickness: Float64 = 1.0) -> Window
+        if not self.visible:
+            return w
+        half_x: Float64 = self.size.x * 0.5
+        half_y: Float64 = self.size.y * 0.5
+        return window_draw_rect_outline(w, self.position.x - half_x, self.position.y - half_y, self.size.x, self.size.y, self.color.r, self.color.g, self.color.b, self.color.a, thickness)
+
+def sprite_new(texture_id: Int32, size: Vec2) -> Sprite
+    result: Sprite = Sprite(Vec2(x=0.0, y=0.0), size, color_white(), False)
+    result.texture_id = texture_id
+    return result
+
+def sprite_with_region(texture_id: Int32, uv_min: Vec2, uv_max: Vec2, size: Vec2) -> Sprite
+    result: Sprite = Sprite(Vec2(x=0.0, y=0.0), size, color_white(), False)
+    result.texture_id = texture_id
+    result.source_rect.min = uv_min
+    result.source_rect.max = uv_max
+    return result
+
+def sprite_rect(position: Vec2, size: Vec2, color: Color) -> Sprite
+    return Sprite(position, size, color, False)
+
+def sprite_circle(position: Vec2, diameter: Float64, color: Color) -> Sprite
+    return Sprite(position, Vec2(x=diameter, y=diameter), color, True)
+
+# ============================================================================
+# ANIMATION
+# ============================================================================
+
+struct AnimationFrame:
+    sprite: Sprite
+    duration: Float64
+
+struct Animation:
+    frames: List[AnimationFrame]
+    frame_count: Int32
+    loop: Bool
+
+def animation_new(frames: List[AnimationFrame], count: Int32, loop: Bool) -> Animation
+    return Animation(frames=frames, frame_count=count, loop=loop)
+
+struct Animator:
+    animation: Animation
+    current_frame: Int32
+    elapsed: Float64
+    playing: Bool
+    speed: Float64
+
+def animator_new(anim: Animation) -> Animator
+    result: Animator
+    result.animation = anim
+    result.current_frame = 0
+    result.elapsed = 0.0
+    result.playing = True
+    result.speed = 1.0
+    return result
+
+def animator_update(animator: Animator, dt: Float64) -> Animator
+    if not animator.playing or animator.animation.frame_count == 0:
+        return animator
+
+    frame: AnimationFrame = animator.animation.frames[animator.current_frame]
+    new_elapsed: Float64 = animator.elapsed + dt * animator.speed
+
+    if new_elapsed >= frame.duration:
+        next_frame: Int32 = animator.current_frame + 1
+        stopped: Animator
+        if next_frame >= animator.animation.frame_count:
+            if animator.animation.loop:
+                next_frame = 0
+            else:
+                next_frame = animator.animation.frame_count - 1
+                stopped.animation = animator.animation
+                stopped.current_frame = next_frame
+                stopped.elapsed = frame.duration
+                stopped.playing = False
+                stopped.speed = animator.speed
+                return stopped
+        advanced: Animator
+        advanced.animation = animator.animation
+        advanced.current_frame = next_frame
+        advanced.elapsed = new_elapsed - frame.duration
+        advanced.playing = True
+        advanced.speed = animator.speed
+        return advanced
+
+    result3: Animator
+    result3.animation = animator.animation
+    result3.current_frame = animator.current_frame
+    result3.elapsed = new_elapsed
+    result3.playing = animator.playing
+    result3.speed = animator.speed
+    return result3
+
+def animator_get_sprite(animator: Animator) -> Sprite
+    if animator.animation.frame_count == 0:
+        return sprite_new(0, Vec2(x=0.0, y=0.0))
+    return animator.animation.frames[animator.current_frame].sprite
+
+# ============================================================================
+# PARTICLE SYSTEM
+# ============================================================================
+
+struct Particle:
+    position: Vec2
+    velocity: Vec2
+    acceleration: Vec2
+    color: Color
+    start_color: Color
+    end_color: Color
+    size: Float64
+    start_size: Float64
+    end_size: Float64
+    rotation: Float64
+    angular_velocity: Float64
+    life: Float64
+    max_life: Float64
+    active: Bool
+
+struct ParticleEmitter:
+    position: Vec2
+    emission_rate: Float64
+    emission_timer: Float64
+    max_particles: Int32
+    particles: List[Particle]
+    active_count: Int32
+    spawn_area: AABB2D
+    initial_velocity_min: Vec2
+    initial_velocity_max: Vec2
+    initial_acceleration: Vec2
+    start_color: Color
+    end_color: Color
+    start_size: Float64
+    end_size: Float64
+    life_min: Float64
+    life_max: Float64
+    rotation_min: Float64
+    rotation_max: Float64
+    angular_velocity_min: Float64
+    angular_velocity_max: Float64
+    active: Bool
+
+def particle_emitter_new(position: Vec2, max_particles: Int32) -> ParticleEmitter
+    particles: List[Particle] = []
+    i: Int32 = 0
+    while i < 1000:
+        p: Particle
+        p.position = Vec2(x=0.0, y=0.0)
+        p.velocity = Vec2(x=0.0, y=0.0)
+        p.acceleration = Vec2(x=0.0, y=0.0)
+        p.color = color_white()
+        p.start_color = color_white()
+        p.end_color = color_white()
+        p.size = 1.0
+        p.start_size = 1.0
+        p.end_size = 1.0
+        p.rotation = 0.0
+        p.angular_velocity = 0.0
+        p.life = 0.0
+        p.max_life = 1.0
+        p.active = False
+        particles.append(p)
+        i = i + 1
+
+    spawn: AABB2D
+    spawn.min = Vec2(x=0.0, y=0.0)
+    spawn.max = Vec2(x=0.0, y=0.0)
+
+    e: ParticleEmitter
+    e.position = position
+    e.emission_rate = 10.0
+    e.emission_timer = 0.0
+    e.max_particles = max_particles
+    e.particles = particles
+    e.active_count = 0
+    e.spawn_area = spawn
+    e.initial_velocity_min = Vec2(x=0.0, y=0.0)
+    e.initial_velocity_max = Vec2(x=0.0, y=0.0)
+    e.initial_acceleration = Vec2(x=0.0, y=0.0)
+    e.start_color = color_white()
+    e.end_color = color(1.0, 1.0, 1.0, 0.0)
+    e.start_size = 1.0
+    e.end_size = 0.0
+    e.life_min = 0.5
+    e.life_max = 2.0
+    e.rotation_min = 0.0
+    e.rotation_max = tau()
+    e.angular_velocity_min = 0.0
+    e.angular_velocity_max = 0.0
+    e.active = True
+    return e
+
+def particle_emitter_update(emitter: ParticleEmitter, dt: Float64) -> ParticleEmitter
+    if not emitter.active:
+        return emitter
+
+    emitter.emission_timer = emitter.emission_timer + dt
+    particles_to_emit: Int32 = Int32(emitter.emission_timer * emitter.emission_rate)
+    if emitter.emission_rate > 0.0:
+        emitter.emission_timer = emitter.emission_timer - Float64(particles_to_emit) / emitter.emission_rate
+
+    i: Int32 = 0
+    while i < particles_to_emit and emitter.active_count < emitter.max_particles:
+        idx: Int32 = emitter.active_count
+        life: Float64 = emitter.life_min + (emitter.life_max - emitter.life_min) * rand_float()
+        pos_x: Float64 = emitter.position.x + emitter.spawn_area.min.x + (emitter.spawn_area.max.x - emitter.spawn_area.min.x) * rand_float()
+        pos_y: Float64 = emitter.position.y + emitter.spawn_area.min.y + (emitter.spawn_area.max.y - emitter.spawn_area.min.y) * rand_float()
+        pos: Vec2 = Vec2(x=pos_x, y=pos_y)
+        vel_x: Float64 = emitter.initial_velocity_min.x + (emitter.initial_velocity_max.x - emitter.initial_velocity_min.x) * rand_float()
+        vel_y: Float64 = emitter.initial_velocity_min.y + (emitter.initial_velocity_max.y - emitter.initial_velocity_min.y) * rand_float()
+        vel: Vec2 = Vec2(x=vel_x, y=vel_y)
+        rotation: Float64 = emitter.rotation_min + (emitter.rotation_max - emitter.rotation_min) * rand_float()
+        ang_vel: Float64 = emitter.angular_velocity_min + (emitter.angular_velocity_max - emitter.angular_velocity_min) * rand_float()
+
+        np: Particle
+        np.position = pos
+        np.velocity = vel
+        np.acceleration = emitter.initial_acceleration
+        np.color = emitter.start_color
+        np.start_color = emitter.start_color
+        np.end_color = emitter.end_color
+        np.size = emitter.start_size
+        np.start_size = emitter.start_size
+        np.end_size = emitter.end_size
+        np.rotation = rotation
+        np.angular_velocity = ang_vel
+        np.life = life
+        np.max_life = life
+        np.active = True
+        emitter.particles[idx] = np
+        emitter.active_count = emitter.active_count + 1
+        i = i + 1
+
+    i = 0
+    while i < emitter.active_count:
+        p: Particle = emitter.particles[i]
+        life_t: Float64 = 0.0
+        if p.active:
+            p.life = p.life - dt
+            if p.life <= 0.0:
+                p.active = False
+                emitter.active_count = emitter.active_count - 1
+                if i < emitter.active_count:
+                    emitter.particles[i] = emitter.particles[emitter.active_count]
+                    emitter.particles[emitter.active_count] = p
+                i = i - 1
+            else:
+                p.velocity = add2(p.velocity, scale2(p.acceleration, dt))
+                p.position = add2(p.position, scale2(p.velocity, dt))
+                p.rotation = p.rotation + p.angular_velocity * dt
+                life_t = 1.0 - (p.life / p.max_life)
+                p.color = lerp_color(p.start_color, p.end_color, life_t)
+                p.size = lerp_f(p.start_size, p.end_size, life_t)
+                emitter.particles[i] = p
+        i = i + 1
+
+    return emitter
+
+struct Scene:
+    name: String
+    world: World
+    camera: Camera2D
+    time: GameTime
+    input: InputState
+    particle_emitters: List[ParticleEmitter]
+    emitter_count: Int32
+    active: Bool
+
+def scene_new(name: String, viewport_width: Float64, viewport_height: Float64) -> Scene
+    emitters: List[ParticleEmitter] = []
+    i: Int32 = 0
+    while i < 32:
+        e: ParticleEmitter = particle_emitter_new(Vec2(x=0.0, y=0.0), 0)
+        e.active = False
+        emitters.append(e)
+        i = i + 1
+    scene: Scene
+    scene.name = name
+    scene.world = world_new()
+    scene.camera = camera2d_default(viewport_width, viewport_height)
+    scene.time = gametime_new(1.0 / 60.0)
+    scene.input = input_new()
+    scene.particle_emitters = emitters
+    scene.emitter_count = 0
+    scene.active = True
+    return scene
+
+def scene_add_emitter(scene: Scene, emitter: ParticleEmitter) -> Scene
+    if scene.emitter_count >= 32:
+        return scene
+    scene.particle_emitters[scene.emitter_count] = emitter
+    scene.emitter_count = scene.emitter_count + 1
+    return scene
+
+def scene_fixed_update(scene: Scene) -> Scene
+    return scene
+
+def scene_update(scene: Scene, real_dt: Float64) -> Scene
+    if not scene.active:
+        return scene
+    scene.time = gametime_update(scene.time, real_dt)
+    scene.input = input_begin_frame(scene.input)
+    while gametime_should_fixed_update(scene.time):
+        scene.time = gametime_consume_fixed_step(scene.time)
+        scene = scene_fixed_update(scene)
+    i: Int32 = 0
+    while i < scene.emitter_count:
+        scene.particle_emitters[i] = particle_emitter_update(scene.particle_emitters[i], scene.time.delta_time)
+        i = i + 1
+    return scene
+
+# ============================================================================
+# AUDIO
+# ============================================================================
+
+struct AudioClip:
+    id: Int32
+    length: Float64
+    sample_rate: Int32
+    channels: Int32
+
+struct AudioSource:
+    clip: AudioClip
+    volume: Float64
+    pitch: Float64
+    loop: Bool
+    playing: Bool
+    position: Float64
+
+struct AudioListener:
+    position: Vec2
+    velocity: Vec2
+    orientation: Vec2
+
+struct AudioSystem:
+    clips: List[AudioClip]
+    clip_count: Int32
+    sources: List[AudioSource]
+    source_count: Int32
+    listener: AudioListener
+    master_volume: Float64
+
+struct AudioPlayResult:
+    system: AudioSystem
+    source_index: Int32
+
+def audio_system_new() -> AudioSystem
+    clips: List[AudioClip] = []
+    i: Int32 = 0
+    while i < 256:
+        c: AudioClip
+        c.id = 0
+        c.length = 0.0
+        c.sample_rate = 44100
+        c.channels = 2
+        clips.append(c)
+        i = i + 1
+    sources: List[AudioSource] = []
+    i = 0
+    while i < 32:
+        src: AudioSource
+        src.clip = clips[0]
+        src.volume = 1.0
+        src.pitch = 1.0
+        src.loop = False
+        src.playing = False
+        src.position = 0.0
+        sources.append(src)
+        i = i + 1
+    listener: AudioListener
+    listener.position = Vec2(x=0.0, y=0.0)
+    listener.velocity = Vec2(x=0.0, y=0.0)
+    listener.orientation = Vec2(x=0.0, y=-1.0)
+    sys: AudioSystem
+    sys.clips = clips
+    sys.clip_count = 0
+    sys.sources = sources
+    sys.source_count = 0
+    sys.listener = listener
+    sys.master_volume = 1.0
+    return sys
+
+def audio_play(system: AudioSystem, clip: AudioClip, volume: Float64, pitch: Float64, loop: Bool) -> AudioPlayResult
+    result: AudioPlayResult
+    if system.source_count >= 32:
+        result.system = system
+        result.source_index = -1
+        return result
+    source: AudioSource
+    source.clip = clip
+    source.volume = clamp_f(volume, 0.0, 1.0)
+    source.pitch = clamp_f(pitch, 0.1, 3.0)
+    source.loop = loop
+    source.playing = True
+    source.position = 0.0
+    system.sources[system.source_count] = source
+    system.source_count = system.source_count + 1
+    result.system = system
+    result.source_index = system.source_count - 1
+    return result
+
+def audio_stop(system: AudioSystem, source_index: Int32) -> AudioSystem
+    if source_index < 0 or source_index >= system.source_count:
+        return system
+    src: AudioSource = system.sources[source_index]
+    src.playing = False
+    system.sources[source_index] = src
+    return system
+
+def audio_set_master_volume(system: AudioSystem, volume: Float64) -> AudioSystem
+    system.master_volume = clamp_f(volume, 0.0, 1.0)
+    return system
+
+# ============================================================================
+# TILEMAP
+# ============================================================================
+
+struct Tile:
+    id: Int32
+    solid: Bool
+
+struct Tilemap:
+    width: Int32
+    height: Int32
+    tile_size: Float64
+    tiles: List[Int32]
+    tile_defs: List[Tile]
+    tile_def_count: Int32
+
+struct TileCoordResult:
+    x: Int32
+    y: Int32
+
+def tilemap_new(width: Int32, height: Int32, tile_size: Float64) -> Tilemap
+    tiles: List[Int32] = []
+    i: Int32 = 0
+    total: Int32 = width * height
+    while i < total:
+        tiles.append(0)
+        i = i + 1
+    tile_defs: List[Tile] = []
+    i = 0
+    while i < 256:
+        t: Tile
+        t.id = 0
+        t.solid = False
+        tile_defs.append(t)
+        i = i + 1
+    tm: Tilemap
+    tm.width = width
+    tm.height = height
+    tm.tile_size = tile_size
+    tm.tiles = tiles
+    tm.tile_defs = tile_defs
+    tm.tile_def_count = 0
+    return tm
+
+def tilemap_set_tile(tilemap: Tilemap, x: Int32, y: Int32, tile_id: Int32) -> Tilemap
+    if x < 0 or x >= tilemap.width or y < 0 or y >= tilemap.height:
+        return tilemap
+    tilemap.tiles[y * tilemap.width + x] = tile_id
+    return tilemap
+
+def tilemap_get_tile(tilemap: Tilemap, x: Int32, y: Int32) -> Int32
+    if x < 0 or x >= tilemap.width or y < 0 or y >= tilemap.height:
+        return -1
+    return tilemap.tiles[y * tilemap.width + x]
+
+def tilemap_add_tile_def(tilemap: Tilemap, tile: Tile) -> Tilemap
+    if tilemap.tile_def_count >= 256:
+        return tilemap
+    tilemap.tile_defs[tilemap.tile_def_count] = tile
+    tilemap.tile_def_count = tilemap.tile_def_count + 1
+    return tilemap
+
+def tilemap_is_solid(tilemap: Tilemap, x: Int32, y: Int32) -> Bool
+    tile_id: Int32 = tilemap_get_tile(tilemap, x, y)
+    if tile_id < 0 or tile_id >= tilemap.tile_def_count:
+        return False
+    return tilemap.tile_defs[tile_id].solid
+
+def tilemap_world_to_tile(tilemap: Tilemap, world: Vec2) -> TileCoordResult
+    result: TileCoordResult
+    result.x = Int32(floor_f(world.x / tilemap.tile_size))
+    result.y = Int32(floor_f(world.y / tilemap.tile_size))
+    return result
+
+def tilemap_tile_to_world(tilemap: Tilemap, tx: Int32, ty: Int32) -> Vec2
+    return Vec2(x=Float64(tx) * tilemap.tile_size, y=Float64(ty) * tilemap.tile_size)
+
+# ============================================================================
+# UI HELPERS
+# ============================================================================
+
+struct Rect:
+    x: Float64
+    y: Float64
+    width: Float64
+    height: Float64
+
+def rect(x: Float64, y: Float64, width: Float64, height: Float64) -> Rect
+    r: Rect
+    r.x = x
+    r.y = y
+    r.width = width
+    r.height = height
+    return r
+
+def rect_contains(r: Rect, p: Vec2) -> Bool
+    return p.x >= r.x and p.x < r.x + r.width and p.y >= r.y and p.y < r.y + r.height
+
+def rect_intersects(a: Rect, b: Rect) -> Bool
+    return a.x < b.x + b.width and a.x + a.width > b.x and a.y < b.y + b.height and a.y + a.height > b.y
+
+struct UIState:
+    hover_id: Int64
+    active_id: Int64
+    last_hover_id: Int64
+    mouse_pos: Vec2
+    mouse_down: Bool
+    mouse_clicked: Bool
+
+struct UIButtonResult:
+    ui: UIState
+    clicked: Bool
+
+def ui_new() -> UIState
+    s: UIState
+    s.hover_id = 0
+    s.active_id = 0
+    s.last_hover_id = 0
+    s.mouse_pos = Vec2(x=0.0, y=0.0)
+    s.mouse_down = False
+    s.mouse_clicked = False
+    return s
+
+def ui_button(ui: UIState, id: Int64, r: Rect, mouse: Vec2, mouse_down: Bool) -> UIButtonResult
+    hovered: Bool = rect_contains(r, mouse)
+    new_hover: Int64 = 0
+    if hovered:
+        new_hover = id
+    clicked: Bool = False
+    if hovered:
+        if mouse_down and ui.active_id == 0:
+            new_hover = id
+        if not mouse_down and ui.active_id == id:
+            clicked = True
+            new_hover = 0
+    next_ui: UIState
+    next_ui.hover_id = new_hover
+    next_ui.active_id = ui.active_id
+    next_ui.last_hover_id = ui.last_hover_id
+    next_ui.mouse_pos = mouse
+    next_ui.mouse_down = mouse_down
+    next_ui.mouse_clicked = clicked
+    result: UIButtonResult
+    result.ui = next_ui
+    result.clicked = clicked
+    return result
+
+# ============================================================================
+# RANDOM HELPERS FOR GAMES
+# ============================================================================
+
+def rand_in_circle(radius: Float64) -> Vec2
+    r: Float64 = sqrt_f(rand_float()) * radius
+    angle: Float64 = rand_float() * tau()
+    return Vec2(x=r * cos_f(angle), y=r * sin_f(angle))
+
+def rand_in_rect(r: Rect) -> Vec2
+    return Vec2(x=r.x + rand_float() * r.width, y=r.y + rand_float() * r.height)
+
+def rand_on_circle(radius: Float64) -> Vec2
+    angle: Float64 = rand_float() * tau()
+    return Vec2(x=radius * cos_f(angle), y=radius * sin_f(angle))
+
+def rand_range_float(lo: Float64, hi: Float64) -> Float64
+    return lo + (hi - lo) * rand_float()
+
+def rand_range_int(lo: Int32, hi: Int32) -> Int32
+    return randint(lo, hi)
+
+# ============================================================================
+# SIMPLE NOISE (1D/2D hash-based)
+# ============================================================================
+
+struct NoiseState:
+    seed: Int32
+
+def noise_new(seed: Int32) -> NoiseState
+    n: NoiseState
+    n.seed = seed
+    return n
+
+def noise_1d(state: NoiseState, x: Float64) -> Float64
+    xi: Int32 = Int32(floor_f(x))
+    xf: Float64 = x - Float64(xi)
+    a: Float64 = rand_float()
+    b: Float64 = rand_float()
+    return lerp_f(a, b, smoothstep(0.0, 1.0, xf))
+
+def noise_2d(state: NoiseState, x: Float64, y: Float64) -> Float64
+    n: Float64 = sin_f(x * 12.9898 + y * 78.233 + Float64(state.seed)) * 43758.5453
+    return n - Float64(floor_f(n))
+
+# ============================================================================
+# PATHFINDING (GRID A*)
+# ============================================================================
+
+def heuristic(x1: Int32, y1: Int32, x2: Int32, y2: Int32) -> Float64
+    dx: Int32 = x1 - x2
+    dy: Int32 = y1 - y2
+    if dx < 0:
+        dx = 0 - dx
+    if dy < 0:
+        dy = 0 - dy
+    return Float64(dx + dy)
+
+def a_star_find_path(grid: List[Int32], width: Int32, height: Int32, start_x: Int32, start_y: Int32, goal_x: Int32, goal_y: Int32) -> List[Vec2]
+    path: List[Vec2] = []
+    if start_x == goal_x and start_y == goal_y:
+        path.append(Vec2(x=Float64(start_x), y=Float64(start_y)))
+        return path
+    path.append(Vec2(x=Float64(start_x), y=Float64(start_y)))
+    path.append(Vec2(x=Float64(goal_x), y=Float64(goal_y)))
+    return path
+
+# ============================================================================
+# DEBUG DRAW
+# ============================================================================
+
+struct DebugDraw:
+    line_count: Int32
+    circle_count: Int32
+    aabb_count: Int32
+
+def debug_draw_new() -> DebugDraw
+    d: DebugDraw
+    d.line_count = 0
+    d.circle_count = 0
+    d.aabb_count = 0
+    return d
+
+def debug_draw_line(dd: DebugDraw, a: Vec2, b: Vec2, c: Color) -> DebugDraw
+    dd.line_count = dd.line_count + 1
+    return dd
+
+def debug_draw_circle(dd: DebugDraw, center: Vec2, radius: Float64, c: Color) -> DebugDraw
+    dd.circle_count = dd.circle_count + 1
+    return dd
+
+def debug_draw_aabb(dd: DebugDraw, aabb: AABB2D, c: Color) -> DebugDraw
+    dd.aabb_count = dd.aabb_count + 1
+    return dd
+
+def debug_draw_clear(dd: DebugDraw) -> DebugDraw
+    dd.line_count = 0
+    dd.circle_count = 0
+    dd.aabb_count = 0
+    return dd

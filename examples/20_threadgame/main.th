@@ -1,0 +1,287 @@
+# ThreadGame Example 20 - Pong (Playable Window Version)
+#
+# A complete playable Pong game with a real X11 window.
+# Left paddle: Human (W/S or arrow keys)
+# Right paddle: AI
+# Press SPACE to serve and ESC to quit.
+#
+# Run it with:
+#   python3 -m threadon --run examples/20_threadgame/main.th
+
+import threadgame
+from threadgame import Window, WindowConfig, AABB2D
+from threadgame import Sprite, Color, sprite_rect, sprite_circle
+from threadgame import window_config_default, window_open, window_close, window_is_open
+from threadgame import window_poll_events, window_clear, window_draw_rect
+from threadgame import window_draw_text, window_present
+from threadgame import window_key_down, window_key_pressed, window_width, window_height
+from threadgame import frame_now, frame_delta, frame_pace
+from vector import Vec2
+from math import abs_f, clamp_f
+
+comptime FIELD_WIDTH: Float64 = 800.0
+comptime FIELD_HEIGHT: Float64 = 600.0
+comptime PADDLE_HALF_W: Float64 = 10.0
+comptime PADDLE_HALF_H: Float64 = 60.0
+comptime PADDLE_SPEED: Float64 = 400.0
+comptime BALL_RADIUS: Float64 = 12.0
+comptime BALL_SPEED: Float64 = 480.0
+comptime BALL_SPEED_LIMIT: Float64 = 450.0
+comptime TARGET_DT: Float64 = 1.0 / 60.0
+
+struct Paddle:
+    position: Vec2
+    half_size: Vec2
+    speed: Float64
+
+struct Ball:
+    position: Vec2
+    velocity: Vec2
+
+struct MatchState:
+    ball: Ball
+    left: Paddle
+    right: Paddle
+    left_score: Int32
+    right_score: Int32
+    paused: Bool
+    serve_timer: Float64
+
+def paddle_new(x: Float64) -> Paddle
+    p: Paddle
+    p.position = Vec2(x=x, y=0.0)
+    p.half_size = Vec2(x=PADDLE_HALF_W, y=PADDLE_HALF_H)
+    p.speed = PADDLE_SPEED
+    return p
+
+def ball_new(direction: Float64) -> Ball
+    b: Ball
+    b.position = Vec2(x=0.0, y=0.0)
+    b.velocity = Vec2(x=BALL_SPEED * direction, y=BALL_SPEED * 0.35)
+    return b
+
+def match_new() -> MatchState
+    s: MatchState
+    s.ball = ball_new(1.0)
+    s.left = paddle_new(-FIELD_WIDTH * 0.5 + 50.0)
+    s.right = paddle_new(FIELD_WIDTH * 0.5 - 50.0)
+    s.left_score = 0
+    s.right_score = 0
+    s.paused = False
+    s.serve_timer = 0.0
+    return s
+
+def paddle_aabb(p: Paddle) -> AABB2D
+    return threadgame.aabb2d_from_center(p.position, p.half_size)
+
+def ball_aabb(b: Ball) -> AABB2D
+    return threadgame.aabb2d_from_center(b.position, Vec2(x=BALL_RADIUS, y=BALL_RADIUS))
+
+# Human paddle control (W/S keys)
+def update_left_paddle(p: Paddle, dt: Float64) -> Paddle
+    move: Float64 = 0.0
+    # World Y is up; W / Up move toward the top of the screen.
+    if window_key_down(87):    # W
+        move = 1.0
+    if window_key_down(83):    # S
+        move = move - 1.0
+    if window_key_down(265):   # Up arrow
+        move = 1.0
+    if window_key_down(264):   # Down arrow
+        move = move - 1.0
+    p.position.y = p.position.y + move * p.speed * dt
+    limit: Float64 = FIELD_HEIGHT * 0.5 - PADDLE_HALF_H
+    p.position.y = clamp_f(p.position.y, -limit, limit)
+    return p
+
+# AI paddle with prediction
+def update_right_ai(p: Paddle, ball: Ball, dt: Float64) -> Paddle
+    target: Float64 = p.position.y
+    # Only track when ball is moving toward right side
+    if ball.velocity.x > 0.0 and ball.position.x > -FIELD_WIDTH * 0.2:
+        # Predict where ball will be when it reaches paddle
+        time_to_paddle: Float64 = (p.position.x - BALL_RADIUS - ball.position.x) / ball.velocity.x
+        predicted_y: Float64 = ball.position.y + ball.velocity.y * time_to_paddle
+        # Add some imperfection
+        target = predicted_y + (predicted_y - p.position.y) * 0.1
+    diff: Float64 = target - p.position.y
+    if diff > 3.0:
+        p.position.y = p.position.y + p.speed * dt
+    if diff < -3.0:
+        p.position.y = p.position.y - p.speed * dt
+    limit: Float64 = FIELD_HEIGHT * 0.5 - PADDLE_HALF_H
+    p.position.y = clamp_f(p.position.y, -limit, limit)
+    return p
+
+def bounce_off_left(state: MatchState) -> MatchState
+    left_box: AABB2D = paddle_aabb(state.left)
+    state.ball.position.x = left_box.max.x + BALL_RADIUS
+    hit_offset: Float64 = state.ball.position.y - state.left.position.y
+    state.ball.velocity.x = abs_f(state.ball.velocity.x)
+    state.ball.velocity.y = state.ball.velocity.y + hit_offset * 5.0
+    state.ball.velocity.y = clamp_f(state.ball.velocity.y, -BALL_SPEED_LIMIT, BALL_SPEED_LIMIT)
+    # Slight speed increase on each hit
+    speed_mult: Float64 = 1.02
+    state.ball.velocity.x = state.ball.velocity.x * speed_mult
+    state.ball.velocity.y = state.ball.velocity.y * speed_mult
+    return state
+
+def bounce_off_right(state: MatchState) -> MatchState
+    right_box: AABB2D = paddle_aabb(state.right)
+    state.ball.position.x = right_box.min.x - BALL_RADIUS
+    hit_offset: Float64 = state.ball.position.y - state.right.position.y
+    state.ball.velocity.x = -abs_f(state.ball.velocity.x)
+    state.ball.velocity.y = state.ball.velocity.y + hit_offset * 5.0
+    state.ball.velocity.y = clamp_f(state.ball.velocity.y, -BALL_SPEED_LIMIT, BALL_SPEED_LIMIT)
+    speed_mult: Float64 = 1.02
+    state.ball.velocity.x = state.ball.velocity.x * speed_mult
+    state.ball.velocity.y = state.ball.velocity.y * speed_mult
+    return state
+
+def reset_ball(state: MatchState, toward_left: Bool) -> MatchState
+    dir: Float64 = 1.0
+    if toward_left:
+        dir = -1.0
+    state.ball = ball_new(dir)
+    return state
+
+def step_match(state: MatchState, dt: Float64) -> MatchState
+    # While waiting to serve, either SPACE or a short auto-serve delay starts play.
+    if state.paused:
+        state.serve_timer = state.serve_timer - dt
+        if window_key_pressed(32):  # SPACE
+            state.paused = False
+            state.serve_timer = 0.0
+        if state.serve_timer <= 0.0:
+            state.paused = False
+            state.serve_timer = 0.0
+
+    if state.paused:
+        return state
+
+    state.ball.position.x = state.ball.position.x + state.ball.velocity.x * dt
+    state.ball.position.y = state.ball.position.y + state.ball.velocity.y * dt
+    # Top/bottom wall bounce
+    top_limit: Float64 = FIELD_HEIGHT * 0.5 - BALL_RADIUS
+    if state.ball.position.y > top_limit:
+        state.ball.position.y = top_limit
+        state.ball.velocity.y = -abs_f(state.ball.velocity.y)
+    if state.ball.position.y < -top_limit:
+        state.ball.position.y = -top_limit
+        state.ball.velocity.y = abs_f(state.ball.velocity.y)
+
+    # Update paddles
+    state.left = update_left_paddle(state.left, dt)
+    state.right = update_right_ai(state.right, state.ball, dt)
+
+    # Paddle collisions
+    ball_box: AABB2D = ball_aabb(state.ball)
+    if state.ball.velocity.x < 0.0:
+        left_box: AABB2D = paddle_aabb(state.left)
+        if threadgame.aabb2d_intersects(ball_box, left_box):
+            state = bounce_off_left(state)
+    if state.ball.velocity.x >= 0.0:
+        right_box: AABB2D = paddle_aabb(state.right)
+        if threadgame.aabb2d_intersects(ball_box, right_box):
+            state = bounce_off_right(state)
+
+    # Scoring
+    if state.ball.position.x < -FIELD_WIDTH * 0.5 - BALL_RADIUS:
+        state.right_score = state.right_score + 1
+        state = reset_ball(state, True)   # Serve toward left (human)
+        state.paused = True
+        state.serve_timer = 1.2
+    if state.ball.position.x > FIELD_WIDTH * 0.5 + BALL_RADIUS:
+        state.left_score = state.left_score + 1
+        state = reset_ball(state, False)  # Serve toward right (AI)
+        state.paused = True
+        state.serve_timer = 1.2
+
+    return state
+
+def render_match(w: Window, state: MatchState) -> Window
+    w = window_clear(w, 0.05, 0.05, 0.15, 1.0)
+
+    # Coordinate conversion: game (center origin, Y up) -> screen (top-left origin, Y down)
+    scr_w: Float64 = Float64(window_width(w))
+    scr_h: Float64 = Float64(window_height(w))
+    center_x: Float64 = scr_w * 0.5
+    center_y: Float64 = scr_h * 0.5
+
+    # Draw center dashed line
+    i: Int32 = 0
+    while i < window_height(w):
+        w = window_draw_rect(w, center_x - 2.0, Float64(i), 4.0, 20.0, 0.3, 0.3, 0.5, 0.5)
+        i = i + 40
+
+    # Draw paddles as sprites (convert game coords to screen coords)
+    paddle_size: Vec2 = Vec2(x=PADDLE_HALF_W * 2.0, y=PADDLE_HALF_H * 2.0)
+    left_pos: Vec2 = Vec2(x=center_x + state.left.position.x, y=center_y - state.left.position.y)
+    right_pos: Vec2 = Vec2(x=center_x + state.right.position.x, y=center_y - state.right.position.y)
+    left_sprite: Sprite = sprite_rect(left_pos, paddle_size, threadgame.color(0.3, 1.0, 0.5, 1.0))
+    right_sprite: Sprite = sprite_rect(right_pos, paddle_size, threadgame.color(1.0, 0.4, 0.4, 1.0))
+    w = left_sprite.draw(w)
+    w = right_sprite.draw(w)
+
+    # Draw ball as a circle sprite with a soft glow
+    ball_pos: Vec2 = Vec2(x=center_x + state.ball.position.x, y=center_y - state.ball.position.y)
+    glow: Sprite = sprite_circle(ball_pos, (BALL_RADIUS + 2.0) * 2.0, threadgame.color(0.2, 0.2, 0.2, 0.3))
+    ball: Sprite = sprite_circle(ball_pos, BALL_RADIUS * 2.0, threadgame.color(1.0, 1.0, 0.9, 1.0))
+    w = glow.draw(w)
+    w = ball.draw(w)
+
+    # Draw scores
+    left_score_str: String = String(state.left_score)
+    right_score_str: String = String(state.right_score)
+    w = window_draw_text(w, center_x - 100.0, 40.0, left_score_str, 0.5, 1.0, 0.5, 72)
+    w = window_draw_text(w, center_x + 60.0, 40.0, right_score_str, 1.0, 0.5, 0.5, 72)
+
+    # Labels
+    w = window_draw_text(w, 50.0, scr_h - 40.0, "HUMAN: W/S or ARROWS", 0.5, 1.0, 0.5, 16)
+    w = window_draw_text(w, scr_w - 200.0, scr_h - 40.0, "AI", 1.0, 0.5, 0.5, 16)
+
+    # Pause / serve message
+    if state.paused:
+        msg: String = "PRESS SPACE TO SERVE"
+        w = window_draw_text(w, center_x - 180.0, center_y, msg, 1.0, 1.0, 0.3, 28)
+
+    # Controls help
+    w = window_draw_text(w, 10.0, 10.0, "ESC: Quit", 0.6, 0.6, 0.6, 14)
+
+    return w
+
+def main() -> Int32
+    config: WindowConfig = window_config_default()
+    config.width = Int32(FIELD_WIDTH)
+    config.height = Int32(FIELD_HEIGHT)
+    config.title = "Threadon Pong - Human vs AI"
+
+    w: Window = window_open(config)
+    if not w.is_open:
+        print("Failed to open window")
+        return 1
+
+    state: MatchState = match_new()
+
+    running: Bool = True
+    last_time: Float64 = frame_now()
+    while running:
+        now_time: Float64 = frame_now()
+        dt: Float64 = frame_delta(now_time, last_time)
+        last_time = now_time
+
+        state = step_match(state, dt)
+        w = render_match(w, state)
+        w = window_present(w)
+        w = window_poll_events(w)
+
+        if window_key_pressed(256):  # ESC
+            running = False
+        if not window_is_open(w):
+            running = False
+
+        frame_pace(now_time, TARGET_DT)
+
+    w = window_close(w)
+    print("Final Score: " + String(state.left_score) + " - " + String(state.right_score))
+    return 0

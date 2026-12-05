@@ -1,0 +1,29 @@
+module threadgame.native.x11
+lang c
+source x11_window.c
+
+link -lX11
+
+export tgx11_init Int32 Int32 Int32 String
+export tgx11_clear Int32 Float64 Float64 Float64 Float64
+export tgx11_draw_rect Int32 Float64 Float64 Float64 Float64 Float64 Float64 Float64 Float64
+export tgx11_draw_rect_outline Int32 Float64 Float64 Float64 Float64 Float64 Float64 Float64 Float64 Float64
+export tgx11_draw_circle Int32 Float64 Float64 Float64 Float64 Float64 Float64 Float64
+export tgx11_draw_line Int32 Float64 Float64 Float64 Float64 Float64 Float64 Float64
+export tgx11_draw_text Int32 Float64 Float64 String Float64 Float64 Float64 Int32
+export tgx11_present Int32
+export tgx11_get_width Int32
+export tgx11_get_height Int32
+export tgx11_is_running Int32
+export tgx11_poll_events Int32
+export tgx11_key_down Int32 Int32
+export tgx11_key_pressed Int32 Int32
+export tgx11_key_released Int32 Int32
+export tgx11_mouse_down Int32 Int32
+export tgx11_mouse_pressed Int32 Int32
+export tgx11_mouse_released Int32 Int32
+export tgx11_mouse_x Float64
+export tgx11_mouse_y Float64
+export tgx11_mouse_delta_x Float64
+export tgx11_mouse_delta_y Float64
+export tgx11_shutdown Int32
