@@ -1,0 +1,44 @@
+# Example: Threadon + Python (PyClass / PyFunction)
+#
+# Demonstrates:
+# - Auto-importing Python packages (no manual manifest files)
+# - Calling Python functions from Threadon
+# - Using PyClass and PyFunction as opaque Python handle types
+# - Making a real HTTP request and showing the response
+
+import python.requests as req
+
+def main() -> Int32
+    print("Threadon + Python requests (PyClass/PyFunction)")
+    print("==============================================")
+
+    # PyClass handle to a Python object (requests.Session instance)
+    session: PyClass = req.Session()
+
+    # PyFunction is an opaque Python handle type (can hold callable/object handles)
+    hook: PyFunction = session
+    print("hook handle (PyFunction): " + hook)
+
+    # Real HTTP GET request (returns a PyClass handle to requests.Response)
+    response: PyClass = session.get("https://httpbin.org/get")
+    print("response handle: " + response)
+
+    # Read response fields via Python method/attribute dispatch
+    status: PyClass = response.status_code()
+    reason: PyClass = response.reason()
+    url: PyClass = response.url()
+    text: PyClass = response.text()
+    headers: PyClass = response.headers()
+    print("status_code: " + status)
+    print("reason: " + reason)
+    print("url: " + url)
+    print("headers: " + headers)
+    print("text: " + text)
+
+    # Another real request (POST)
+    post_resp: PyClass = req.post("https://httpbin.org/post")
+    print("post status: " + post_resp.status_code())
+    print("post url: " + post_resp.url())
+
+    print("ok")
+    return 0

@@ -129,6 +129,7 @@ TYPES = {
     "Float16", "Float32", "Float64",
     "Bool", "String",
     "NoneType",
+    "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool",
     "Int", "Float", "Number", "Builtin",
 }
 

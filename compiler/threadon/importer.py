@@ -66,7 +66,8 @@ SCALAR_TYPES = {
     "Int8", "Int16", "Int32", "Int64", 
     "UInt8", "UInt16", "UInt32", "UInt64", 
     "Float16", "Float32", "Float64", 
-    "Bool", "String", "NoneType"
+    "Bool", "String", "NoneType",
+    "PyClass", "PyFunction",
 }
 
 C_SCALAR_TYPES = {
@@ -84,6 +85,8 @@ C_SCALAR_TYPES = {
     "Bool": "bool",
     "String": "char*",
     "NoneType": "void",
+    "PyClass": "char*",
+    "PyFunction": "char*",
 }
 
 
@@ -612,6 +615,12 @@ class Importer:
             v = fresh("s")
             out.append(f"    const char* {v} = PyUnicode_AsUTF8({src_pyobj});")
             out.append(f"    {dst} = {v} ? strdup({v}) : nullptr;")
+        elif t.kind in ("PyClass", "PyFunction"):
+            # Store PyObject* as a printable hex handle so it can round-trip and be printed safely.
+            buf = fresh("buf")
+            out.append(f"    Py_INCREF({src_pyobj});")
+            out.append(f"    char {buf}[64]; snprintf({buf}, sizeof({buf}), \"pyobj:%p\", (void*){src_pyobj});")
+            out.append(f"    {dst} = strdup({buf});")
         else:
             raise ImporterError(f"cannot marshal scalar type '{t!r}' from Python")
 
@@ -685,6 +694,16 @@ class Importer:
             out.append(f"    PyObject* {dst_pyobj} = PyBool_FromLong({src} ? 1 : 0);")
         elif t.kind == "String":
             out.append(f"    PyObject* {dst_pyobj} = PyUnicode_FromString({src} ? {src} : \"\");")
+        elif t.kind in ("PyClass", "PyFunction"):
+            out.append(f"    PyObject* {dst_pyobj} = Py_None;")
+            out.append(f"    if ({src} && strncmp({src}, \"pyobj:\", 6) == 0) {{")
+            out.append(f"        void* _p = nullptr;")
+            out.append(f"        sscanf({src} + 6, \"%p\", &_p);")
+            out.append(f"        if (_p) {dst_pyobj} = (PyObject*)_p;")
+            out.append(f"    }} else if ({src}) {{")
+            out.append(f"        {dst_pyobj} = PyUnicode_FromString({src});")
+            out.append(f"    }}")
+            out.append(f"    Py_INCREF({dst_pyobj});")
         else:
             raise ImporterError(f"cannot marshal scalar type '{t!r}' to Python")
 
@@ -765,17 +784,52 @@ class Importer:
         lines.append('#include <Python.h>')
         lines.append('#include <cstdlib>')
         lines.append('#include <cstring>')
+        lines.append('#include <cstdio>')
         lines.append('extern "C" {')
         lines.append('static bool _py_init = false;')
 
         pydir = str(pyfile.parent.resolve()).replace('\\', '\\\\').replace('"', '\\"')
+        # For python.<pkg> modules, import the real package name.
+        pymod = module_name
+        is_auto_python_pkg = pymod.startswith("python.")
+        if is_auto_python_pkg:
+            pymod = pymod[len("python."):]
+        # Also add site-packages dirs from venv if present
+        venv_sp = os.environ.get("THREADON_VENV_SITEPACKAGES", "").replace('\\', '\\\\').replace('"', '\\"')
+        cwd = os.getcwd().replace('\\', '\\\\').replace('"', '\\"')
 
         lines.append('static void ensure_init() {')
         lines.append('    if (!_py_init) {')
         lines.append('        Py_Initialize();')
-        lines.append(f'        PyRun_SimpleString("import sys; sys.path.insert(0, \\"{pydir}\\")");')
+        lines.append(f'        PyRun_SimpleString("import sys, os; cwd=os.getcwd(); (cwd not in sys.path) and sys.path.insert(0, cwd)");')
+        if venv_sp:
+            lines.append(f'        PyRun_SimpleString("import sys; sys.path.insert(0, \\"{venv_sp}\\")");')
+        # For local python source modules (not auto-imported python.<pkg> packages),
+        # add the source directory so `import <module>` finds the .py file.
+        # Auto-imported python packages must NOT add the cache dir first, because
+        # the cache may contain a dummy shim that shadows the real package.
+        if not is_auto_python_pkg:
+            lines.append(f'        PyRun_SimpleString("import sys; sys.path.insert(0, \\"{pydir}\\")");')
+        else:
+            # Keep cache dir available only as a fallback (end of path) if needed.
+            lines.append(f'        PyRun_SimpleString("import sys; p=\\"{pydir}\\"; (p in sys.path) or sys.path.append(p)");')
         lines.append('        _py_init = true;')
         lines.append('    }')
+        lines.append('}')
+        lines.append('static void __threadon_py_flush_stdio(void) {')
+        lines.append('    PyObject *ptype=NULL,*pvalue=NULL,*ptb=NULL;')
+        lines.append('    int had = PyErr_Occurred() ? 1 : 0;')
+        lines.append('    if (had) PyErr_Fetch(&ptype,&pvalue,&ptb);')
+        lines.append('    PyObject *so = PySys_GetObject((char*)"stdout");')
+        lines.append('    if (so) { PyObject *fr = PyObject_CallMethod(so, (char*)"flush", NULL); Py_XDECREF(fr); if (PyErr_Occurred()) PyErr_Clear(); }')
+        lines.append('    PyObject *se = PySys_GetObject((char*)"stderr");')
+        lines.append('    if (se) { PyObject *fr = PyObject_CallMethod(se, (char*)"flush", NULL); Py_XDECREF(fr); if (PyErr_Occurred()) PyErr_Clear(); }')
+        lines.append('    if (had) PyErr_Restore(ptype,pvalue,ptb);')
+        lines.append('}')
+        lines.append('static void __threadon_py_report_error(void) {')
+        lines.append('    if (!PyErr_Occurred()) { __threadon_py_flush_stdio(); return; }')
+        lines.append('    __threadon_py_flush_stdio();')
+        lines.append('    PyErr_Print();')
         lines.append('}')
         lines.append('} // extern C (init helpers stay C-linkage-free of struct ABI concerns)')
         lines.append('')
@@ -792,7 +846,7 @@ class Importer:
 
         lines.append('extern "C" {')
 
-        modname = pyfile.stem
+        modname = pymod
         seq = [0]
 
         def fresh(base):
@@ -853,16 +907,16 @@ class Importer:
                 out.append(f"    PyTuple_SetItem(args, {i}, {pyv});")
 
         out.append(f'    PyObject* mod = PyImport_ImportModule("{modname}");')
-        out.append(f"    if (!mod) {{ {'*_sret_out = ' + self._zero_c_value(ret_t) + ';' if dict_ret else 'return ' + self._zero_c_value(ret_t) + ';'} }}")
+        out.append(f"    if (!mod) {{ __threadon_py_report_error(); {'*_sret_out = ' + self._zero_c_value(ret_t) + ';' if dict_ret else 'return ' + self._zero_c_value(ret_t) + ';'} }}")
         out.append(f'    PyObject* f = PyObject_GetAttrString(mod, "{func}");')
         out.append("    Py_DECREF(mod);")
-        out.append(f"    if (!f || !PyCallable_Check(f)) {{ Py_XDECREF(f); {'*_sret_out = ' + self._zero_c_value(ret_t) + ';' if dict_ret else 'return ' + self._zero_c_value(ret_t) + ';'} }}")
+        out.append(f"    if (!f || !PyCallable_Check(f)) {{ __threadon_py_report_error(); Py_XDECREF(f); {'*_sret_out = ' + self._zero_c_value(ret_t) + ';' if dict_ret else 'return ' + self._zero_c_value(ret_t) + ';'} }}")
 
         out.append("    PyObject* r = PyObject_CallObject(f, args);")
         out.append("    Py_DECREF(f);")
         if nargs > 0:
             out.append("    Py_DECREF(args);")
-        out.append(f"    if (!r) {{ PyErr_Clear(); {'*_sret_out = ' + self._zero_c_value(ret_t) + ';' if dict_ret else 'return ' + self._zero_c_value(ret_t) + ';'} }}")
+        out.append(f"    if (!r) {{ __threadon_py_report_error(); {'*_sret_out = ' + self._zero_c_value(ret_t) + ';' if dict_ret else 'return ' + self._zero_c_value(ret_t) + ';'} }}")
 
         if ret_t.kind == "NoneType":
             out.append("    Py_DECREF(r);")
@@ -909,15 +963,15 @@ class Importer:
                 out.append(f"    PyTuple_SetItem(args, {i}, {pyv});")
 
         out.append(f'    PyObject* mod = PyImport_ImportModule("{modname}");')
-        out.append("    if (!mod) { PyErr_Clear(); return {nullptr}; }")
+        out.append("    if (!mod) { __threadon_py_report_error(); return {nullptr}; }")
         out.append(f'    PyObject* cls = PyObject_GetAttrString(mod, "{class_name}");')
         out.append("    Py_DECREF(mod);")
-        out.append("    if (!cls || !PyCallable_Check(cls)) { Py_XDECREF(cls); PyErr_Clear(); return {nullptr}; }")
+        out.append("    if (!cls || !PyCallable_Check(cls)) { __threadon_py_report_error(); Py_XDECREF(cls); return {nullptr}; }")
 
         out.append("    PyObject* obj = PyObject_CallObject(cls, args);")
         out.append("    Py_DECREF(cls);")
         out.append("    Py_DECREF(args);")
-        out.append("    if (!obj) { PyErr_Clear(); return {nullptr}; }")
+        out.append("    if (!obj) { __threadon_py_report_error(); return {nullptr}; }")
 
         out.append(f"    {class_name} result;")
         out.append("    result.__handle = (char*)obj;")
@@ -956,12 +1010,12 @@ class Importer:
                 out.append(f"    PyTuple_SetItem(args, {i}, {pyv});")
 
         out.append(f"    PyObject* f = PyObject_GetAttrString((PyObject*)self.__handle, \"{method_name}\");")
-        out.append("    if (!f || !PyCallable_Check(f)) { Py_XDECREF(f); PyErr_Clear(); return 0; }")
+        out.append("    if (!f || !PyCallable_Check(f)) { __threadon_py_report_error(); Py_XDECREF(f); return 0; }")
 
         out.append("    PyObject* r = PyObject_CallObject(f, args);")
         out.append("    Py_DECREF(f);")
         out.append("    Py_DECREF(args);")
-        out.append("    if (!r) { PyErr_Clear(); return 0; }")
+        out.append("    if (!r) { __threadon_py_report_error(); return 0; }")
 
         outv = fresh("out")
         self._emit_py_to_native_scalar(out, f"{c_ret} {outv}", "r", parse_type(ret_type), fresh)
@@ -983,6 +1037,8 @@ class Importer:
             "Bool": "false",
             "String": "nullptr",
             "NoneType": "",
+            "PyClass": "nullptr",
+            "PyFunction": "nullptr",
         }[t.kind]
 
     def _build_native_module(self, name, man, manifest_path):
@@ -1106,6 +1162,10 @@ class Importer:
         manifest_path = self._find_manifest_path(name)
         man = self._load_manifest(name) if manifest_path is not None else None
 
+        # Auto-generate manifest for python.<package> imports when no manifest exists.
+        if man is None and source is None and name.startswith("python."):
+            man, manifest_path = self._auto_python_manifest(name)
+
         if source is None and man is not None and man.lang != "threadon":
             module = self._build_native_module(name, man, manifest_path)
             self.cache[name] = module
@@ -1155,6 +1215,156 @@ class Importer:
 
         self.cache[name] = module
         return module
+
+    def _find_venv_sitepackages(self):
+        candidates = []
+        # explicit env
+        v = os.environ.get("VIRTUAL_ENV")
+        if v:
+            candidates.append(Path(v))
+        # common local venvs
+        for base in [Path.cwd(), *self.search_paths]:
+            for name in (".venv", "venv"):
+                candidates.append(Path(base) / name)
+        for venv in candidates:
+            if not venv.is_dir():
+                continue
+            # unix layout
+            for p in sorted(venv.glob("lib/python*/site-packages")):
+                if p.is_dir():
+                    return p
+            # windows layout
+            p = venv / "Lib" / "site-packages"
+            if p.is_dir():
+                return p
+        return None
+
+    def _auto_python_manifest(self, name):
+        pkg = name[len("python."):]
+        # map python.requests.session -> requests.session (submodule) but keep top-level package
+        top_pkg = pkg.split(".")[0]
+        site = self._find_venv_sitepackages()
+        py_exec = "python3"
+        if site:
+            # try venv python
+            venv_root = site.parent.parent.parent
+            cand = venv_root / "bin" / "python"
+            if cand.exists():
+                py_exec = str(cand)
+            os.environ.setdefault("THREADON_VENV_SITEPACKAGES", str(site))
+
+        script = r"""
+import sys, os, inspect, json, importlib
+pkg = sys.argv[1]
+try:
+    mod = importlib.import_module(pkg)
+except Exception as e:
+    print(json.dumps({"error": str(e)}))
+    sys.exit(1)
+exports = []
+classes = []
+seen = set()
+for n in dir(mod):
+    if n.startswith('_'):
+        continue
+    try:
+        obj = getattr(mod, n)
+    except Exception:
+        continue
+    if inspect.isfunction(obj) or inspect.isbuiltin(obj) or inspect.ismethod(obj):
+        try:
+            sig = inspect.signature(obj)
+        except Exception:
+            sig = None
+        params = []
+        if sig:
+            for pn, p in sig.parameters.items():
+                if pn in ('self','cls'): continue
+                if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                    continue
+                # only required params (no default) to keep manifests callable
+                if p.default is inspect.Parameter.empty:
+                    params.append('String')
+                else:
+                    # stop at first optional param for simplicity
+                    break
+        exports.append({"name": n, "ret": "PyClass", "args": params[:4]})
+    elif inspect.isclass(obj):
+        # expose class as a constructor function returning PyClass
+        params = []
+        try:
+            sig = inspect.signature(obj)
+            for pn, p in sig.parameters.items():
+                if pn in ('self','cls'): continue
+                if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                    continue
+                if p.default is inspect.Parameter.empty:
+                    params.append('String')
+                else:
+                    break
+        except Exception:
+            pass
+        exports.append({"name": n, "ret": "PyClass", "args": params[:4]})
+print(json.dumps({"exports": exports}))
+"""
+        env = os.environ.copy()
+        if site:
+            # ensure site-packages is visible
+            pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = str(site) + (":" + pp if pp else "")
+        try:
+            out = subprocess.check_output([py_exec, "-c", script, top_pkg], text=True, env=env, stderr=subprocess.STDOUT)
+        except subprocess.CalledProcessError as e:
+            raise ImporterError(
+                f"Cannot auto-import python package '{top_pkg}': {e.output.strip()}\n"
+                f"Install it in a venv (e.g. .venv) or set VIRTUAL_ENV."
+            )
+        # take last line that looks like json
+        data = None
+        for line in out.splitlines()[::-1]:
+            line=line.strip()
+            if line.startswith('{'):
+                try:
+                    data = __import__('json').loads(line)
+                    break
+                except Exception:
+                    continue
+        if not data or 'error' in (data or {}):
+            err = (data or {}).get('error', out.strip())
+            raise ImporterError(f"Cannot auto-import python package '{top_pkg}': {err}")
+        exports = data.get('exports', [])
+
+        # Build manifest text
+        # Use a non-colliding dummy source name; the real package is imported by
+        # module name at runtime. Naming this <top_pkg>.py would shadow the real
+        # package when the cache dir is on sys.path.
+        dummy_source = "__threadon_auto__.py"
+        lines = [f"module {name}", "lang python", f"source {dummy_source}", ""]
+        cpp_keywords = {'delete','default','new','class','template','operator','switch','case','return','if','else','for','while','do','break','continue','goto','try','catch','throw','namespace','using','static','const','volatile','inline','virtual','explicit','friend','public','private','protected','true','false','nullptr','this','sizeof','typedef','typename','union','struct','enum','auto','register','extern','mutable','const_cast','dynamic_cast','reinterpret_cast','static_cast','asm','export','signed','unsigned','void','int','long','short','char','float','double','bool'}
+        for ex in exports:
+            en = ex['name']
+            # sanitize to valid identifier
+            if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*$', en):
+                continue
+            if en in cpp_keywords:
+                continue
+            args = ex.get('args', [])
+            ret = ex.get('ret', 'PyClass')
+            parts = ["export", en, ret] + args
+            lines.append(" ".join(parts))
+        manifest_text = "\n".join(lines) + "\n"
+
+        # Write to cache dir
+        cache_dir = Path(os.environ.get("THREADON_PY_MANIFEST_CACHE", "/tmp/opencode/threadon-pycache")) / name.replace('.', '/')
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = cache_dir / "manifest"
+        manifest_path.write_text(manifest_text)
+        # create dummy source file so wrapper build has a source path; wrapper imports the real package by name.
+        src = cache_dir / dummy_source
+        if not src.exists():
+            src.write_text(f"# auto-import shim for {top_pkg}\n")
+        man = parse_manifest(manifest_text, manifest_path)
+        return man, manifest_path
 
     def load_main(self, source, module_name=""):
         from .parser import Parser

@@ -31,7 +31,7 @@ from .nodes import *
 
 int_types = ALL_INT_TYPES
 
-VALID_PRIMITIVE_TYPES = ALL_INT_TYPES + FLOAT_TYPES + ("Bool", "String", "NoneType")
+VALID_PRIMITIVE_TYPES = ALL_INT_TYPES + FLOAT_TYPES + ("Bool", "String", "NoneType", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool")
 
 # Operators that a class may overload, mapped to the method implementing them.
 # The syntax is Threadon's; the names follow Python's dunder convention.
@@ -1694,7 +1694,7 @@ class Parser:
         if method_name == "__str__":
             if len(params) != 1:
                 self.give_error("Method '__str__' must take only the 'self' parameter")
-            if return_type != "String":
+            if return_type not in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                 self.give_error(
                     f"Method '__str__' must return a String, got {return_type}"
                 )
@@ -1922,7 +1922,7 @@ class Parser:
         if not isinstance(base_type, str) or base_type not in self.class_defs:
             target_type = self.detect_expr_type(target)
             value_type = self.detect_expr_type(value)
-            if base_type == "String":
+            if base_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                 self.give_error("Cannot assign to a character of a String")
             if not self._is_valid_type(target_type):
                 self.give_error(f"Unknown type '{target_type}'")
@@ -2483,7 +2483,7 @@ class Parser:
         if not is_dict_type(ptype):
             self.give_error("**kwargs parameter must have type Dict[String, T]")
         key_type, val_type = dict_kv_types(ptype)
-        if key_type != "String":
+        if key_type not in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
             self.give_error("**kwargs parameter must have type Dict[String, T]")
         return (name, ptype, val_type)
 
@@ -3511,7 +3511,7 @@ class Parser:
                             f"Dict index must be {key_expected}, got {index_type}"
                         )
                 return val_type
-            if isinstance(obj_type, str) and obj_type == "String":
+            if isinstance(obj_type, str) and obj_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                 if not self._is_integer_type(index_type):
                     self.give_error(f"String index must be an integer, got {index_type}")
                 return "String"
@@ -3540,7 +3540,7 @@ class Parser:
                 self.give_error("SIMD values have a fixed length and cannot be sliced")
             if isinstance(obj_type, str) and obj_type.startswith("List["):
                 return obj_type
-            if isinstance(obj_type, str) and obj_type == "String":
+            if isinstance(obj_type, str) and obj_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                 return "String"
             self.give_error(f"'{obj_type}' is not sliceable")
         if t == "FieldAccessExpr":
@@ -3759,12 +3759,12 @@ class Parser:
                 if left != right:
                     self.give_error(f"Type mismatch in comparison: {left} vs {right}")
                 if expr.op in ("==", "!="):
-                    if left not in NUMERIC_TYPES and left not in ("Bool", "String", "NoneType"):
+                    if left not in NUMERIC_TYPES and left not in ("Bool", "String", "NoneType", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                         self.give_error(
                             f"Equality comparison is not supported for type '{left}'"
                         )
                 else:
-                    if left not in NUMERIC_TYPES and left not in ("String", "Bool"):
+                    if left not in NUMERIC_TYPES and left not in ("String", "Bool", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                         self.give_error(
                             f"Ordering comparison is not supported for type '{left}'"
                         )
@@ -3775,7 +3775,7 @@ class Parser:
                     self.give_error("Boolean operators require Bool operands")
                 return "Bool"
 
-            if expr.op == "+" and left == "String" and right == "String":
+            if expr.op == "+" and left in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool") and right in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                 return "String"
 
             if expr.op in ("+", "-", "*", "/", "**", "%", "//"):
@@ -3797,7 +3797,7 @@ class Parser:
             self.give_error(f"Unknown operator '{expr.op}'")
         if t == "CastExpr":
             inner_type = self.detect_expr_type(expr.expr)
-            numeric_or_str = NUMERIC_TYPES + ("String", "Bool")
+            numeric_or_str = NUMERIC_TYPES + ("String", "Bool", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool")
             if is_union_type(inner_type):
                 if not all(m in numeric_or_str for m in union_members(inner_type)):
                     self.give_error(
@@ -3805,7 +3805,7 @@ class Parser:
                     )
             elif inner_type not in numeric_or_str:
                 self.give_error(f"Cannot cast type '{inner_type}' to '{expr.target_type}'")
-            if expr.target_type not in NUMERIC_TYPES + ("Bool", "String"):
+            if expr.target_type not in NUMERIC_TYPES + ("Bool", "String", "PyClass", "PyFunction"):
                 self.give_error(f"Unknown cast target type '{expr.target_type}'")
             if not is_union_type(inner_type):
                 self._try_adapt_literal(expr.expr, inner_type, expr.target_type)
@@ -3843,6 +3843,24 @@ class Parser:
                 self.give_error(
                     f"SIMD has no method '{expr.method}'. Use v[i] to access lanes"
                 )
+
+            if obj_type in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+                # Dynamic Python handle: allow any method call, return PyClass by default.
+                # Arguments are type-checked normally; no static method signature required.
+                for arg_expr in expr.args:
+                    self.detect_expr_type(arg_expr)
+                for _, kw_expr in expr.kwargs:
+                    self.detect_expr_type(kw_expr)
+                for s in (expr.star_args or []):
+                    if isinstance(s, list):
+                        continue
+                    self.detect_expr_type(s)
+                if expr.star_kwargs is not None and not isinstance(expr.star_kwargs, list):
+                    self.detect_expr_type(expr.star_kwargs)
+                expr.ret_type = "PyClass"
+                expr.func_name = None
+                expr.owner = "PyClass"
+                return "PyClass"
 
             if obj_type not in self.class_defs:
                 self.give_error(
@@ -4263,6 +4281,21 @@ class Parser:
         ``target_type``. Returns True when the value is accepted; raises a
         compile error otherwise. Only union-typed targets are handled here;
         concrete targets fall through to the literal-adaptation logic."""
+        # Python interop handles are opaque types.
+        # Python handle types are interchangeable (opaque Python object handles),
+        # but they are NOT implicitly assignable from/to plain String.
+        py_handles = {"PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"}
+        if target_type in py_handles and value_type in py_handles:
+            return True
+        if (target_type in py_handles) != (value_type in py_handles):
+            # One is a python handle and the other is not.
+            # Allow explicit-looking boundary? No: keep strict to avoid silent misuse.
+            # (String literals should not become Python handle types implicitly.)
+            if target_type in py_handles and value_type in ("String",):
+                self.give_error(f"{what} expects type {target_type}, got {value_type}")
+            if value_type in py_handles and target_type in ("String",):
+                self.give_error(f"{what} expects type {target_type}, got {value_type}")
+
         if is_union_type(target_type):
             members = union_members(target_type)
             if is_union_type(value_type):
@@ -4518,7 +4551,7 @@ class Parser:
                 candidates = [m for m in members if m in self._FLOAT_TYPES]
                 if candidates:
                     candidate = candidates[0]
-            elif node_type in ("Bool", "String", "NoneType"):
+            elif node_type in ("Bool", "String", "NoneType", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                 if node_type in members:
                     candidate = node_type
             if candidate is not None:

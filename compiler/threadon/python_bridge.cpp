@@ -337,3 +337,120 @@ extern "C" void threadon_python_bridge_init() {
     if (!Py_IsInitialized())
         Py_Initialize();
 }
+
+#include <cstdio>
+#include <cstring>
+
+static PyObject* __th_handle_to_pyobj(const char* handle) {
+    if (!handle) { Py_INCREF(Py_None); return Py_None; }
+    if (strcmp(handle, "__threadon_null__") == 0) { Py_INCREF(Py_None); return Py_None; }
+    if (strncmp(handle, "pyobj:", 6) == 0) {
+        void* p = nullptr;
+        if (sscanf(handle + 6, "%p", &p) == 1 && p) {
+            PyObject* obj = (PyObject*)p;
+            Py_INCREF(obj);
+            return obj;
+        }
+    }
+    // Fallback: treat as string
+    return PyUnicode_FromString(handle);
+}
+
+static char* __th_pyobj_to_handle(PyObject* obj) {
+    if (!obj) {
+        return strdup("");
+    }
+    // For simple scalar types return a readable string representation.
+    if (PyUnicode_Check(obj)) {
+        const char* s = PyUnicode_AsUTF8(obj);
+        return strdup(s ? s : "");
+    }
+    if (PyBool_Check(obj)) {
+        return strdup(PyObject_IsTrue(obj) ? "true" : "false");
+    }
+    if (PyLong_Check(obj)) {
+        PyObject* s = PyObject_Str(obj);
+        const char* c = s ? PyUnicode_AsUTF8(s) : "0";
+        char* out = strdup(c ? c : "0");
+        Py_XDECREF(s);
+        return out;
+    }
+    if (PyFloat_Check(obj)) {
+        PyObject* s = PyObject_Str(obj);
+        const char* c = s ? PyUnicode_AsUTF8(s) : "0.0";
+        char* out = strdup(c ? c : "0.0");
+        Py_XDECREF(s);
+        return out;
+    }
+    if (obj == Py_None) {
+        return strdup("None");
+    }
+    // For bytes, decode/repr
+    if (PyBytes_Check(obj)) {
+        PyObject* s = PyObject_Str(obj);
+        const char* c = s ? PyUnicode_AsUTF8(s) : "";
+        char* out = strdup(c ? c : "");
+        Py_XDECREF(s);
+        return out;
+    }
+    // Complex objects: keep as handle so methods can be called.
+    Py_INCREF(obj);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "pyobj:%p", (void*)obj);
+    return strdup(buf);
+}
+
+extern "C" char* __threadon_py_method_call(char* handle, char* method, long long argc,
+                                           char* a0, char* a1, char* a2, char* a3) {
+    if (!Py_IsInitialized()) Py_Initialize();
+    PyObject* obj = __th_handle_to_pyobj(handle);
+    if (!obj) { PyErr_Clear(); return strdup(""); }
+
+    // Special: __str__ / __repr__ / __type__ helpers
+    if (method && strcmp(method, "__threadon_str__") == 0) {
+        PyObject* s = PyObject_Str(obj);
+        const char* c = s ? PyUnicode_AsUTF8(s) : "";
+        char* out = strdup(c ? c : "");
+        Py_XDECREF(s);
+        Py_DECREF(obj);
+        return out;
+    }
+
+    PyObject* attr = PyObject_GetAttrString(obj, method ? method : "");
+    Py_DECREF(obj);
+    if (!attr) {
+        PyErr_Clear();
+        // Return empty string for missing attrs
+        return strdup("");
+    }
+
+    PyObject* result = nullptr;
+    if (PyCallable_Check(attr)) {
+        char* argv[4] = {a0, a1, a2, a3};
+        int n = (int)argc;
+        if (n < 0) n = 0;
+        if (n > 4) n = 4;
+        PyObject* tuple = PyTuple_New(n);
+        for (int i = 0; i < n; i++) {
+            PyObject* arg = __th_handle_to_pyobj(argv[i]);
+            PyTuple_SetItem(tuple, i, arg); // steals ref
+        }
+        result = PyObject_CallObject(attr, tuple);
+        Py_DECREF(tuple);
+        if (!result) {
+            PyErr_Print();
+            PyErr_Clear();
+            Py_DECREF(attr);
+            return strdup("");
+        }
+    } else {
+        // property/attribute access: return the attribute value
+        result = attr;
+        Py_INCREF(result);
+    }
+    Py_DECREF(attr);
+
+    char* out = __th_pyobj_to_handle(result);
+    Py_DECREF(result);
+    return out;
+}

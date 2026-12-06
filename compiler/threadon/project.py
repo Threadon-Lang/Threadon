@@ -57,6 +57,8 @@ class ProjectConfig:
     include: List[str] = field(default_factory=lambda: ["src"])
     test: List[str] = field(default_factory=lambda: ["tests"])
     dependencies: Dict[str, str] = field(default_factory=dict)
+    venv_dir: str = ".venv"
+    python_requirements: List[str] = field(default_factory=list)
     source_file: Optional[Path] = None
 
     @property
@@ -267,25 +269,31 @@ def _string_list(value: Any, label: str, path: Path) -> List[str]:
 
 
 def _validate_toml(data: Dict[str, Any], path: Path) -> None:
-    allowed_sections = {"project", "dependencies", "paths"}
+    allowed_sections = {"project", "dependencies", "paths", "python"}
     for key in data:
         if key not in allowed_sections:
             raise ProjectError(f"{path}: unknown section '{key}'")
     project = data.get("project", {})
     paths = data.get("paths", {})
     dependencies = data.get("dependencies", {})
+    python = data.get("python", {})
     if not isinstance(project, dict):
         raise ProjectError(f"{path}: '[project]' must be a table")
     if not isinstance(paths, dict):
         raise ProjectError(f"{path}: '[paths]' must be a table")
     if not isinstance(dependencies, dict):
         raise ProjectError(f"{path}: '[dependencies]' must be a table")
+    if not isinstance(python, dict):
+        raise ProjectError(f"{path}: '[python]' must be a table")
     for key in project:
         if key not in {"name", "version", "main", "test"}:
             raise ProjectError(f"{path}: unknown [project] key '{key}'")
     for key in paths:
         if key not in {"include", "test"}:
             raise ProjectError(f"{path}: unknown [paths] key '{key}'")
+    for key in python:
+        if key not in {"venv_dir", "requirements_list", "requirements", "python_requirements"}:
+            raise ProjectError(f"{path}: unknown [python] key '{key}'")
     for name, value in dependencies.items():
         if not isinstance(value, str):
             raise ProjectError(
@@ -303,6 +311,7 @@ def parse_project_text(text: str, root: Path, path: Optional[Path] = None) -> Pr
     project = data.get("project", {})
     paths = data.get("paths", {})
     dependencies = data.get("dependencies", {})
+    python = data.get("python", {})
 
     name = project.get("name", root.name)
     version = project.get("version", "0.1.0")
@@ -318,6 +327,12 @@ def parse_project_text(text: str, root: Path, path: Optional[Path] = None) -> Pr
     test_value = paths.get("test", project.get("test", ["tests"]))
     test = _string_list(test_value, "paths.test", path)
 
+    venv_dir = python.get("venv_dir", ".venv")
+    if not isinstance(venv_dir, str) or not venv_dir:
+        raise ProjectError(f"{path}: 'python.venv_dir' must be a non-empty string")
+    req_value = python.get("requirements_list", python.get("requirements", python.get("python_requirements", [])))
+    python_requirements = _string_list(req_value, "python.requirements_list", path)
+
     return ProjectConfig(
         root=root.resolve(),
         name=name,
@@ -326,6 +341,8 @@ def parse_project_text(text: str, root: Path, path: Optional[Path] = None) -> Pr
         include=include,
         test=test,
         dependencies=dict(dependencies),
+        venv_dir=venv_dir,
+        python_requirements=python_requirements,
         source_file=path,
     )
 
@@ -382,6 +399,10 @@ def render_project(config: ProjectConfig) -> str:
         "[paths]",
         f"include = {_toml_string_array(config.include)}",
         f"test = {_toml_string_array(config.test)}",
+        "",
+        "[python]",
+        f"venv_dir = {_toml_string(config.venv_dir)}",
+        f"requirements_list = {_toml_string_array(config.python_requirements)}",
         "",
     ])
     return "\n".join(lines)

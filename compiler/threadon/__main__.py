@@ -217,15 +217,26 @@ def build_native_shared_libs(modules, output_dir):
         link_extra = _python_link_flags() if is_python else []
         link_extra = link_extra + native_link_flags(mod.links)
         sources = [str(mod.native_source)] + [str(s) for s in (mod.extra_sources or [])]
-        result = _run_tool(
-            [tc.compiler, *tc.shared_args, *includes, *flags,
-             "-o", str(so), *sources, *link_extra],
-            capture_output=True,
-            text=True,
-        )
+
+        # Compile each source to an object file, then link once.
+        # This avoids invalid commands like `g++ -c -o out a.cpp b.cpp`.
+        objects = []
+        for src in sources:
+            src_path = Path(src)
+            obj = output_dir / f"{src_path.stem}.{mod.name}.o"
+            compile_cmd = [tc.compiler, *tc.object_args, *includes, *flags, str(src_path), "-o", str(obj)]
+            result = _run_tool(compile_cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                tool_error(
+                    f"{tc.compiler} failed compiling {mod.name} ({tc.name}):\n{result.stderr}"
+                )
+            objects.append(str(obj))
+
+        link_cmd = [tc.compiler, *tc.shared_args, *objects, *link_extra, "-o", str(so)]
+        result = _run_tool(link_cmd, capture_output=True, text=True)
         if result.returncode != 0:
             tool_error(
-                f"{tc.compiler} failed compiling {mod.name} ({tc.name}):\n{result.stderr}"
+                f"{tc.compiler} failed linking {mod.name} ({tc.name}):\n{result.stderr}"
             )
         libs.append(so)
     return libs
@@ -322,7 +333,6 @@ def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
                     tc = mod.toolchain
                     if tc.cxx:
                         linker = "g++"
-                    mod_obj = td / f"{mod.name}.{tc.object_ext}"
                     flags = mod.flags or []
                     includes = _python_includes() if tc.name == "python" else []
                     if tc.name == "python":
@@ -330,16 +340,19 @@ def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
                     sources = [str(mod.native_source)] + [
                         str(extra) for extra in (mod.extra_sources or [])
                     ]
-                    result = _run_tool(
-                        [tc.compiler, *tc.object_args, *includes, *flags, "-o", str(mod_obj), *sources],
-                        capture_output=True,
-                        text=True,
-                    )
-                    if result.returncode != 0:
-                        tool_error(
-                            f"{tc.compiler} failed compiling {mod.name} ({tc.name}):\n{result.stderr}"
+                    for src in sources:
+                        src_path = Path(src)
+                        mod_obj = td / f"{src_path.stem}.{mod.name}.{tc.object_ext}"
+                        result = _run_tool(
+                            [tc.compiler, *tc.object_args, *includes, *flags, "-o", str(mod_obj), str(src_path)],
+                            capture_output=True,
+                            text=True,
                         )
-                    objs.append(str(mod_obj))
+                        if result.returncode != 0:
+                            tool_error(
+                                f"{tc.compiler} failed compiling {mod.name} ({tc.name}):\n{result.stderr}"
+                            )
+                        objs.append(str(mod_obj))
         result = _run_tool(
             [linker, *objs, "-o", str(out_path), "-no-pie", "-lm", *link_flags, *link_extra],
             capture_output=True,

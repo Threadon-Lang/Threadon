@@ -3085,7 +3085,7 @@ class SSABuilder:
 
         v = self.emit_expr(val)
 
-        if v.type != "String":
+        if v.type not in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
             cast = self.new_temp("String")
 
             self.current_block.add_instr(
@@ -3313,6 +3313,10 @@ class SSABuilder:
         if is_simd_type(obj_type) and expr.method == "sum" and not expr.args:
             return self._emit_simd_sum(obj_val, obj_type)
 
+        # Dynamic Python object method call
+        if obj_type in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+            return self._emit_pyclass_method_call(expr, obj_val)
+
         if owner != obj_type:
             owner_fields = self.module.types.get(owner, {})
 
@@ -3395,6 +3399,30 @@ class SSABuilder:
             )
         )
 
+        return v
+
+    def _emit_pyclass_method_call(self, expr, obj_val):
+        # Dynamic Python object method dispatch.
+        # Calls runtime helper: __threadon_py_method_call(obj, method, argc, a0,a1,a2,a3) -> PyClass
+        method_name = self._emit_const_string(expr.method)
+        args = [self.emit_expr(a) for a in expr.args]
+        # pad to 4 args with null PyClass values
+        while len(args) < 4:
+            nullv = self.new_temp("PyClass")
+            self.current_block.add_instr(IRInstr("const", ["__threadon_null__"], result=nullv))
+            args.append(nullv)
+        # argc
+        argc = self.new_temp("Int64")
+        self.current_block.add_instr(IRInstr("const", [len(expr.args)], result=argc))
+        ret_type = expr.ret_type or "PyClass"
+        v = self.new_temp(ret_type)
+        self.current_block.add_instr(
+            IRInstr(
+                "call",
+                ["__threadon_py_method_call", obj_val, method_name, argc] + args[:4],
+                result=v,
+            )
+        )
         return v
 
     def _emit_class_init(self, expr):
@@ -3691,7 +3719,7 @@ class SSABuilder:
                 expr.right
             )
 
-            if expr.op == "+" and left.type == "String" and right.type == "String":
+            if expr.op == "+" and left.type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool") and right.type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
                 v = self.new_temp("String")
                 self.current_block.add_instr(
                     IRInstr(
@@ -4146,7 +4174,7 @@ class SSABuilder:
 
             if (
                 isinstance(obj_type, str)
-                and obj_type == "String"
+                and obj_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool")
             ):
                 v = self.new_temp("String")
                 self.current_block.add_instr(
@@ -4202,7 +4230,7 @@ class SSABuilder:
 
             if (
                 isinstance(obj_type, str)
-                and obj_type == "String"
+                and obj_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool")
             ):
                 v = self.new_temp("String")
                 self.current_block.add_instr(
