@@ -306,6 +306,34 @@ class LLVMIRCompiler:
                 self.out.append("declare i64 @strtoull(i8*, i8**, i32)")
             if "__threadon_py_method_call" in self.used_c_runtime:
                 self.out.append("declare i8* @__threadon_py_method_call(i8*, i8*, i64, i8*, i8*, i8*, i8*)")
+            if "python_eval_python_with_vars" in self.used_c_runtime:
+                self.out.append("declare i8* @python_eval_python_with_vars(i8*, i8*)")
+            if "python_eval_python_with_handles" in self.used_c_runtime:
+                self.out.append("declare i8* @python_eval_python_with_handles(i8*, i64, ...)")
+            if "python_eval_python_string" in self.used_c_runtime:
+                self.out.append("declare i8* @python_eval_python_string(i8*)")
+            if "python_eval_python_string_with_handles" in self.used_c_runtime:
+                self.out.append("declare i8* @python_eval_python_string_with_handles(i8*, i64, ...)")
+            if "__threadon_box_int" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_int(i64)")
+            if "__threadon_box_float" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_float(double)")
+            if "__threadon_box_bool" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_bool(i32)")
+            if "__threadon_box_string" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_string(i8*)")
+            if "__threadon_box_empty_list" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_empty_list()")
+            if "__threadon_box_empty_dict" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_empty_dict()")
+            if "__threadon_box_list_from_handles" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_list_from_handles(i8*, i64, ...)")
+            if "__threadon_box_dict_from_handles" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_dict_from_handles(i8*, i8*, i64, ...)")
+            if "__threadon_box_list_from_struct" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_list_from_struct(i64, i8*)")
+            if "__threadon_box_dict_from_struct" in self.used_c_runtime:
+                self.out.append("declare i8* @__threadon_box_dict_from_struct(i64, i8*, i8*)")
             if "strtod" in self.used_c_runtime:
                 self.out.append("declare double @strtod(i8*, i8**)")
             if "errno" in self.used_c_runtime:
@@ -442,10 +470,17 @@ class LLVMIRCompiler:
             return {"Float16": "half", "Float32": "float", "Float64": "double"}.get(t, "float")
         if t == "bool" or t in ("Bool", "Boolean"):
             return "i1"
-        if t in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        if t in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             return "i8*"
         if t == "NoneType":
             return "i8"
+        # Array types: i8* [N] -> [N x i8*]
+        if isinstance(t, str) and t.endswith("]") and " [" in t:
+            parts = t.split(" [")
+            base = parts[0].strip()
+            size = parts[1].rstrip("]").strip()
+            base_llvm = self.to_llvm_type(base)
+            return f"[{size} x {base_llvm}]"
         if is_simd_type(t):
             # LLVM does not permit vectors of vectors: nested SIMD types are
             # lowered to a single flat vector of the innermost scalar type.
@@ -1110,7 +1145,7 @@ class LLVMIRCompiler:
             eq = f"%{b}_ue{i}"
             if mllvm in ("half", "float", "double"):
                 out.append(f"{eq} = fcmp oeq {mllvm} {lv}, {rv}")
-            elif mllvm == "i8*" and member in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+            elif mllvm == "i8*" and member in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
                 self.used_c_runtime.add("strcmp")
                 sc = f"%{b}_us{i}"
                 out.append(f"{sc} = call i32 @strcmp(i8* {lv}, i8* {rv})")
@@ -2571,6 +2606,9 @@ class LLVMIRCompiler:
         if op == "dict_set":
             return self._emit_dict_set(res, instr)
 
+        if op == "extractvalue":
+            return self._emit_extractvalue(res, rtype, instr)
+
         if op == "string_get":
             return self._emit_string_get(res, instr)
 
@@ -3002,7 +3040,7 @@ class LLVMIRCompiler:
                 )
             cmp_op = "fcmp" if leaf_float else "icmp"
             return f"{res} = {cmp_op} {pred} {ltype} {l}, {r}"
-        if ltype == "i8*" and left.type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool") and right.type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        if ltype == "i8*" and left.type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString") and right.type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             self.used_c_runtime.add("strcmp")
             seq = f"{res}_seq"
             lines = [f"{seq} = call i32 @strcmp(i8* {l}, i8* {r})"]
@@ -3036,6 +3074,34 @@ class LLVMIRCompiler:
         fname = instr.args[0]
         if fname == "__threadon_py_method_call":
             self.used_c_runtime.add("__threadon_py_method_call")
+        if fname == "python_eval_python_with_vars":
+            self.used_c_runtime.add("python_eval_python_with_vars")
+        if fname == "python_eval_python_with_handles":
+            self.used_c_runtime.add("python_eval_python_with_handles")
+        if fname == "python_eval_python_string":
+            self.used_c_runtime.add("python_eval_python_string")
+        if fname == "python_eval_python_string_with_handles":
+            self.used_c_runtime.add("python_eval_python_string_with_handles")
+        if fname == "__threadon_box_int":
+            self.used_c_runtime.add("__threadon_box_int")
+        if fname == "__threadon_box_float":
+            self.used_c_runtime.add("__threadon_box_float")
+        if fname == "__threadon_box_bool":
+            self.used_c_runtime.add("__threadon_box_bool")
+        if fname == "__threadon_box_string":
+            self.used_c_runtime.add("__threadon_box_string")
+        if fname == "__threadon_box_empty_list":
+            self.used_c_runtime.add("__threadon_box_empty_list")
+        if fname == "__threadon_box_empty_dict":
+            self.used_c_runtime.add("__threadon_box_empty_dict")
+        if fname == "__threadon_box_list_from_handles":
+            self.used_c_runtime.add("__threadon_box_list_from_handles")
+        if fname == "__threadon_box_dict_from_handles":
+            self.used_c_runtime.add("__threadon_box_dict_from_handles")
+        if fname == "__threadon_box_list_from_struct":
+            self.used_c_runtime.add("__threadon_box_list_from_struct")
+        if fname == "__threadon_box_dict_from_struct":
+            self.used_c_runtime.add("__threadon_box_dict_from_struct")
         if fname in BUILTIN_SIGS or fname.startswith("list."):
             return self._emit_builtin(res, fname, instr.args[1:])
         args = instr.args[1:]
@@ -3109,7 +3175,7 @@ class LLVMIRCompiler:
 
     def _emit_len(self, res, obj):
         obj_type = obj.type
-        if obj_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        if obj_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             self.used_c_runtime.add("strlen")
             obj_op = self.operand(obj)
             return [f"{res} = call i64 @strlen(i8* {obj_op})"]
@@ -3651,7 +3717,7 @@ class LLVMIRCompiler:
             if "." not in s and "e" not in s and "E" not in s:
                 s += ".0"
             return s
-        if var_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        if var_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             raise NotImplementedError("String globals not yet supported")
         return "zeroinitializer"
 
@@ -4578,7 +4644,7 @@ class LLVMIRCompiler:
             f"{indent}{bufp} = getelementptr i8, i8* {buf}, i64 0"
         )
         fmt = fmtreg
-        if t in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        if t in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             out.append(
                 f"{indent}{fmt} = getelementptr inbounds [3 x i8], [3 x i8]* "
                 f"{self._string_global('%s')}, i64 0, i64 0"
@@ -6420,7 +6486,7 @@ class LLVMIRCompiler:
             eq = self._emit_union_eq_lines(
                 lines, f"{res}_flue", elem_type, ld, val_op
             )
-        elif elem_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        elif elem_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             self.used_c_runtime.add("strcmp")
             seq = f"{res}_fls"
             lines.append(f"{seq} = call i32 @strcmp(i8* {ld}, i8* {val_op})")
@@ -6755,7 +6821,7 @@ class LLVMIRCompiler:
             keq = self._emit_union_eq_lines(
                 lines, f"{res}_get", key_type, loaded_key, key_op
             )
-        elif key_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        elif key_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             self.used_c_runtime.add("strcmp")
             eq = f"{res}_eq"
             lines.append(
@@ -6887,7 +6953,7 @@ class LLVMIRCompiler:
             keq = self._emit_union_eq_lines(
                 lines, f"{res}_set", key_type, old_loaded, key_op
             )
-        elif key_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        elif key_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             self.used_c_runtime.add("strcmp")
             seq = f"{res}_seq"
             lines.append(
@@ -7001,6 +7067,13 @@ class LLVMIRCompiler:
         lines.append(f"{res} = insertvalue {llvm_type} {v1}, {val_llvm}* {new_vals}, 2")
         return lines
 
+    def _emit_extractvalue(self, res, rtype, instr):
+        src = instr.args[0]
+        idx = instr.args[1]
+        src_op = self.operand(src)
+        src_type = self.to_llvm_type(src.type)
+        return f"{res} = extractvalue {src_type} {src_op}, {idx}"
+
     def _emit_select(self, res, instr):
         cond = self.operand(instr.args[0])
         tval = self.operand(instr.args[1], materialize=False)
@@ -7029,7 +7102,7 @@ class LLVMIRCompiler:
             if (
                 materialize
                 and self.templates_enabled
-                and val.type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool")
+                and val.type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString")
             ):
                 tmp = f"%rt{self._tmp_seq}"
                 self._tmp_seq += 1

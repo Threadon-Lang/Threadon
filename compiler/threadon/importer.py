@@ -67,7 +67,7 @@ SCALAR_TYPES = {
     "UInt8", "UInt16", "UInt32", "UInt64", 
     "Float16", "Float32", "Float64", 
     "Bool", "String", "NoneType",
-    "PyClass", "PyFunction",
+    "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString",
 }
 
 C_SCALAR_TYPES = {
@@ -87,6 +87,12 @@ C_SCALAR_TYPES = {
     "NoneType": "void",
     "PyClass": "char*",
     "PyFunction": "char*",
+    "PyDict": "char*",
+    "PyInt": "char*",
+    "PyList": "char*",
+    "PyFloat": "char*",
+    "PyBool": "char*",
+    "PyString": "char*",
 }
 
 
@@ -202,7 +208,7 @@ def parse_type(token, path="<manifest>"):
 class Manifest:
 
     def __init__(self, module=None, lang="threadon", source=None, flags=None,
-                 links=None, exports=None, classes=None):
+                 links=None, exports=None, classes=None, extra_sources=None):
         self.module = module
         self.lang = lang
         self.source = source
@@ -210,6 +216,7 @@ class Manifest:
         self.links = links or []
         self.exports = exports or []
         self.classes = classes or {}
+        self.extra_sources = extra_sources or []
 
 
 def parse_manifest(text, path):
@@ -246,6 +253,8 @@ def parse_manifest(text, path):
             man.flags.extend(parts[1:])
         elif directive == "link":
             man.links.extend(parts[1:])
+        elif directive == "extra":
+            man.extra_sources.extend(parts[1:])
         elif directive == "export":
             if len(parts) < 3:
                 raise ImporterError(
@@ -265,9 +274,17 @@ def parse_manifest(text, path):
             if class_name not in man.classes:
                 man.classes[class_name] = {"init_args": [], "methods": []}
             if parts[2] == "init":
-                for arg in parts[3:]:
+                # Format: class ClassName init ArgType ... [required N]
+                init_args = parts[3:]
+                required_count = 0
+                if "required" in init_args:
+                    req_idx = init_args.index("required")
+                    required_count = int(init_args[req_idx + 1])
+                    init_args = init_args[:req_idx]
+                for arg in init_args:
                     parse_type(arg, path)
-                man.classes[class_name]["init_args"] = parts[3:]
+                man.classes[class_name]["init_args"] = init_args
+                man.classes[class_name]["required_count"] = required_count
             elif parts[2] == "method":
                 if (
                     len(parts) < 6
@@ -443,16 +460,30 @@ def build_native(module):
         subprocess.check_call(cmd, env=env)
         return out
 
-    objects = []
+    # Cache: skip rebuild if .so is newer than all sources
+    out = Path(module.manifest_dir) / f"{module.name}.so"
+    src_paths = []
     for src in [module.native_source] + module.extra_sources:
-        src = Path(src)
-        obj = src.with_suffix(".o")
-        cmd = [tc.compiler] + tc.object_args + includes + module.flags + [str(src), "-o", str(obj)]
+        src_path = Path(src)
+        if not src_path.is_absolute():
+            src_path = module.manifest_dir / src_path
+        src_paths.append(src_path)
+    if out.exists():
+        try:
+            out_m = out.stat().st_mtime
+            if all(p.exists() and p.stat().st_mtime <= out_m for p in src_paths):
+                return out
+        except Exception:
+            pass
+
+    objects = []
+    for src_path in src_paths:
+        obj = module.manifest_dir / f"{src_path.stem}.o"
+        cmd = [tc.compiler] + tc.object_args + includes + module.flags + [str(src_path), "-o", str(obj)]
         subprocess.check_call(cmd, env=env)
         objects.append(str(obj))
     link_flags = native_link_flags(module.links)
 
-    out = Path(module.manifest_dir) / f"{module.name}.so"
     cmd = [tc.compiler] + tc.shared_args + objects + libs + link_flags + ["-o", str(out)]
 
     subprocess.check_call(cmd, env=env)
@@ -475,6 +506,16 @@ class Importer:
 
     def register_source(self, name, source):
         self.sources[name] = source
+
+    def ensure_python_native(self):
+        """Load python_native module if available and not already loaded."""
+        if "python_native" in self.cache:
+            return self.cache["python_native"]
+        try:
+            return self.load("python_native")
+        except ImporterError:
+            # python_native not available, that's OK
+            return None
 
     def _find_manifest_path(self, name):
         if name in self.sources:
@@ -615,7 +656,7 @@ class Importer:
             v = fresh("s")
             out.append(f"    const char* {v} = PyUnicode_AsUTF8({src_pyobj});")
             out.append(f"    {dst} = {v} ? strdup({v}) : nullptr;")
-        elif t.kind in ("PyClass", "PyFunction"):
+        elif t.kind in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
             # Store PyObject* as a printable hex handle so it can round-trip and be printed safely.
             buf = fresh("buf")
             out.append(f"    Py_INCREF({src_pyobj});")
@@ -694,7 +735,7 @@ class Importer:
             out.append(f"    PyObject* {dst_pyobj} = PyBool_FromLong({src} ? 1 : 0);")
         elif t.kind == "String":
             out.append(f"    PyObject* {dst_pyobj} = PyUnicode_FromString({src} ? {src} : \"\");")
-        elif t.kind in ("PyClass", "PyFunction"):
+        elif t.kind in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
             out.append(f"    PyObject* {dst_pyobj} = Py_None;")
             out.append(f"    if ({src} && strncmp({src}, \"pyobj:\", 6) == 0) {{")
             out.append(f"        void* _p = nullptr;")
@@ -942,6 +983,9 @@ class Importer:
 
     def _emit_class_init_thunk(self, class_name, class_info, modname, fresh):
         arg_types = class_info["init_args"]
+        required_count = class_info.get("required_count", len(arg_types))
+        total_args = len(arg_types)
+
         param_parts = [f"{class_name} self"]
         for i, at in enumerate(arg_types):
             param_parts.append(f"{C_SCALAR_TYPES[at]} a{i}")
@@ -951,16 +995,25 @@ class Importer:
         out.append(f"{class_name} {class_name}___init__({params}) {{")
         out.append("    ensure_init();")
 
-        nargs = len(arg_types)
-        if nargs == 0:
-            out.append("    PyObject* args = PyTuple_New(0);")
-        else:
-            out.append(f"    PyObject* args = PyTuple_New({nargs});")
-            for i, arg_type in enumerate(arg_types):
-                th = parse_type(arg_type)
-                pyv = fresh("pyv")
+        # Total number of arguments the Python callable expects
+        py_nargs = total_args
+        out.append(f"    PyObject* args = PyTuple_New({py_nargs});")
+
+        for i in range(total_args):
+            pyv = fresh("pyv")
+            if i < required_count:
+                # Required argument: must be provided
+                th = parse_type(arg_types[i])
                 self._emit_native_to_py_scalar(out, pyv, f"a{i}", th)
-                out.append(f"    PyTuple_SetItem(args, {i}, {pyv});")
+            else:
+                # Optional argument: pass None if not provided (null or empty string)
+                out.append(f"    if (a{i} && a{i}[0] != '\\0') {{")
+                th = parse_type(arg_types[i])
+                self._emit_native_to_py_scalar(out, pyv, f"a{i}", th)
+                out.append(f"    }} else {{")
+                out.append(f"        {pyv} = Py_None; Py_INCREF(Py_None);")
+                out.append(f"    }}")
+            out.append(f"    PyTuple_SetItem(args, {i}, {pyv});")
 
         out.append(f'    PyObject* mod = PyImport_ImportModule("{modname}");')
         out.append("    if (!mod) { __threadon_py_report_error(); return {nullptr}; }")
@@ -1051,8 +1104,11 @@ class Importer:
         module.links = list(man.links)
         module.exports = [(n, r, list(a)) for n, r, a in man.exports]
 
+        manifest_dir = manifest_path.parent.resolve()
+        module.manifest_dir = manifest_dir
+
         if man.source:
-            module.native_source = manifest_path.parent / man.source
+            module.native_source = manifest_dir / man.source
 
         importer_dir = Path(__file__).resolve().parent
 
@@ -1061,24 +1117,31 @@ class Importer:
                 wrapper_cpp = self._generate_python_wrapper(name, man, manifest_path)
                 module.native_source = wrapper_cpp
 
-            candidates = [
-                manifest_path.parent / "python_bridge.cpp",
-                importer_dir / "python_bridge.cpp",
-            ]
+            # For auto-imported Python packages (dummy source __threadon_auto__.py),
+            # don't include python_bridge.cpp - they should use python_native's functions
+            is_auto_import = man.source == "__threadon_auto__.py"
+            if not is_auto_import:
+                candidates = [
+                    manifest_path.parent / "python_bridge.cpp",
+                    importer_dir / "python_bridge.cpp",
+                ]
 
-            bridge_cpp = None
-            for c in candidates:
-                if c.exists():
-                    bridge_cpp = c
-                    break
+                bridge_cpp = None
+                for c in candidates:
+                    if c.exists():
+                        bridge_cpp = c
+                        break
 
-            if bridge_cpp is None:
-                raise ImporterError("python_bridge.cpp missing")
+                if bridge_cpp is None:
+                    raise ImporterError("python_bridge.cpp missing")
 
-            module.extra_sources = [bridge_cpp]
+                module.extra_sources = [bridge_cpp] + [str(manifest_dir / s) for s in man.extra_sources]
+            else:
+                # Auto-imported packages use python_native's bridge functions
+                module.extra_sources = [str(manifest_dir / s) for s in man.extra_sources]
 
         else:
-            module.extra_sources = []
+            module.extra_sources = [str(manifest_dir / s) for s in man.extra_sources]
 
         for export_name, ret, args in man.exports:
             module.func_exports.add(export_name)
@@ -1241,6 +1304,25 @@ class Importer:
 
     def _auto_python_manifest(self, name):
         pkg = name[len("python."):]
+        # fast in-process cache
+        cache = getattr(self, '_auto_py_manifest_cache', None)
+        if cache is None:
+            cache = {}
+            self._auto_py_manifest_cache = cache
+        if name in cache:
+            return cache[name]
+
+        # disk cache: reuse generated manifest if present
+        cache_dir = Path(os.environ.get("THREADON_PY_MANIFEST_CACHE", "/tmp/opencode/threadon-pycache")) / name.replace('.', '/')
+        manifest_path = cache_dir / "manifest"
+        if manifest_path.exists():
+            try:
+                manifest_text = manifest_path.read_text()
+                man = parse_manifest(manifest_text, manifest_path)
+                cache[name] = (man, manifest_path)
+                return cache[name]
+            except Exception:
+                pass
         # map python.requests.session -> requests.session (submodule) but keep top-level package
         top_pkg = pkg.split(".")[0]
         site = self._find_venv_sitepackages()
@@ -1277,34 +1359,44 @@ for n in dir(mod):
         except Exception:
             sig = None
         params = []
+        required_count = 0
         if sig:
             for pn, p in sig.parameters.items():
                 if pn in ('self','cls'): continue
                 if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                     continue
-                # only required params (no default) to keep manifests callable
+                # Use PyClass for all Python object arguments
+                params.append('PyClass')
                 if p.default is inspect.Parameter.empty:
-                    params.append('String')
-                else:
-                    # stop at first optional param for simplicity
-                    break
-        exports.append({"name": n, "ret": "PyClass", "args": params[:4]})
+                    required_count += 1
+        # If there are required params, include them + up to 4 optional.
+        # If no required params (like DataFrame), only include 1 optional param (the first one, usually 'data').
+        if required_count > 0:
+            params = params[:required_count + 4]
+        else:
+            params = params[:1]  # Only first optional param (usually 'data')
+        exports.append({"name": n, "ret": "PyClass", "args": params, "required_count": required_count})
     elif inspect.isclass(obj):
         # expose class as a constructor function returning PyClass
         params = []
+        required_count = 0
         try:
             sig = inspect.signature(obj)
             for pn, p in sig.parameters.items():
                 if pn in ('self','cls'): continue
                 if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
                     continue
+                # Use PyClass for all Python object arguments
+                params.append('PyClass')
                 if p.default is inspect.Parameter.empty:
-                    params.append('String')
-                else:
-                    break
+                    required_count += 1
         except Exception:
             pass
-        exports.append({"name": n, "ret": "PyClass", "args": params[:4]})
+        if required_count > 0:
+            params = params[:required_count + 4]
+        else:
+            params = params[:1]
+        exports.append({"name": n, "ret": "PyClass", "args": params, "required_count": required_count})
 print(json.dumps({"exports": exports}))
 """
         env = os.environ.copy()
@@ -1364,6 +1456,9 @@ print(json.dumps({"exports": exports}))
         if not src.exists():
             src.write_text(f"# auto-import shim for {top_pkg}\n")
         man = parse_manifest(manifest_text, manifest_path)
+        cache = getattr(self, '_auto_py_manifest_cache', None)
+        if cache is not None:
+            cache[name] = (man, manifest_path)
         return man, manifest_path
 
     def load_main(self, source, module_name=""):

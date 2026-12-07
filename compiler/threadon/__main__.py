@@ -281,27 +281,53 @@ def _cpu_mattr_flags():
     return flags
 
 
-def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
+def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None, fast=False):
     """Compile the (patched, harnessed) LLVM IR to a native executable."""
+    import hashlib
     out_path = Path(out_path)
     native = native or []
+    # Executable cache (keyed by IR + native sources + flags)
+    cache_key_parts = [llvm, str(fast), llc, cc]
+    for mod in native:
+        for src in [mod.native_source] + list(mod.extra_sources or []):
+            if src:
+                p = Path(src)
+                if not p.is_absolute() and mod.manifest_dir:
+                    p = mod.manifest_dir / p
+                try:
+                    st = p.stat()
+                    cache_key_parts.append(f"{p}:{st.st_mtime_ns}:{st.st_size}")
+                except Exception:
+                    cache_key_parts.append(str(p))
+        cache_key_parts.extend(mod.flags or [])
+        cache_key_parts.extend(mod.links or [])
+    exe_cache_dir = Path(os.environ.get("THREADON_EXE_CACHE", "/tmp/opencode/threadon-exe-cache"))
+    exe_cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_key = hashlib.sha256("\n".join(cache_key_parts).encode()).hexdigest()
+    cached = exe_cache_dir / cache_key
+    if cached.exists():
+        shutil.copy2(cached, out_path)
+        out_path.chmod(out_path.stat().st_mode | 0o111)
+        return
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         ir = td / "main.ll"
         opt_ir = td / "main.opt.ll"
         obj = td / "main.o"
         ir.write_text(llvm)
-        opt_cmd = shutil.which("opt") or shutil.which("opt-19")
-        if opt_cmd:
-            result = _run_tool(
-                [opt_cmd, "-O2", "-S", str(ir), "-o", str(opt_ir)],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode == 0 and opt_ir.exists():
-                ir = opt_ir
+        if not fast:
+            opt_cmd = shutil.which("opt") or shutil.which("opt-19")
+            if opt_cmd:
+                result = _run_tool(
+                    [opt_cmd, "-O2", "-S", str(ir), "-o", str(opt_ir)],
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode == 0 and opt_ir.exists():
+                    ir = opt_ir
         mattr = _cpu_mattr_flags()
-        llc_cmd = [llc, "-O2", "-filetype=obj", "-o", str(obj)]
+        opt_level = "-O0" if fast else "-O2"
+        llc_cmd = [llc, opt_level, "-filetype=obj", "-o", str(obj)]
         if mattr:
             llc_cmd.append("-mattr=" + ",".join(mattr))
         llc_cmd.append(str(ir))
@@ -314,7 +340,7 @@ def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
             # Older LLVM versions may not know every host feature.  Fall back
             # to the generic target rather than failing the whole build.
             result = _run_tool(
-                [llc, "-O2", "-filetype=obj", "-o", str(obj), str(ir)],
+                [llc, opt_level, "-filetype=obj", "-o", str(obj), str(ir)],
                 capture_output=True,
                 text=True,
             )
@@ -342,6 +368,13 @@ def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
                     ]
                     for src in sources:
                         src_path = Path(src)
+                        if not src_path.is_absolute() and mod.manifest_dir:
+                            src_path = mod.manifest_dir / src_path
+                        # Reuse cached object from build_native when up-to-date
+                        cached_obj = (mod.manifest_dir / f"{src_path.stem}.o") if mod.manifest_dir else None
+                        if cached_obj and cached_obj.exists() and src_path.exists() and cached_obj.stat().st_mtime >= src_path.stat().st_mtime:
+                            objs.append(str(cached_obj))
+                            continue
                         mod_obj = td / f"{src_path.stem}.{mod.name}.{tc.object_ext}"
                         result = _run_tool(
                             [tc.compiler, *tc.object_args, *includes, *flags, "-o", str(mod_obj), str(src_path)],
@@ -360,6 +393,10 @@ def build_executable(llvm, out_path, llc="llc", cc="gcc", native=None):
         )
         if result.returncode != 0:
             tool_error(f"{linker} failed:\n{result.stderr}")
+        try:
+            shutil.copy2(out_path, cached)
+        except Exception:
+            pass
 
 
 _PROJECT_MARKERS = (
@@ -451,7 +488,7 @@ def discover_test_files(targets, cwd, include_paths):
     return list(files.values())
 
 
-def run_one_test_file(path, include_paths, inline_threshold, debug_mode, flag_inf, test_filter=None):
+def run_one_test_file(path, include_paths, inline_threshold, debug_mode, flag_inf, test_filter=None, fast=False):
     """Compile and run a single ``test.th``.
 
     Returns ``(returncode, stdout, stderr)`` on success, or
@@ -477,6 +514,7 @@ def run_one_test_file(path, include_paths, inline_threshold, debug_mode, flag_in
             flag_inf=flag_inf,
             test_filter=test_filter,
             force_test_harness=True,
+            fast=fast,
         )
     except BaseException as e:
         return None, "", f"{type(e).__name__}: {e}"
@@ -553,6 +591,7 @@ def _add_project_compile_args(parser):
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--flag-inf", action="store_true")
     parser.add_argument("-k", "--test-name", metavar="PATTERN")
+    parser.add_argument("--fast", action="store_true", help="Faster dev build: skip IR optimizer and use -O0 toolchain")
 
 
 def _project_command_parser(command):
@@ -577,6 +616,7 @@ def _project_command_parser(command):
         parser.add_argument("-k", "--test-name", metavar="PATTERN")
         parser.add_argument("--debug", action="store_true")
         parser.add_argument("--flag-inf", action="store_true")
+        parser.add_argument("--fast", action="store_true", help="Faster dev build: skip IR optimizer and use -O0 toolchain")
     elif command == "clean":
         parser.add_argument("--modules", action="store_true", help="also clear the user module cache")
     elif command == "cache":
@@ -611,6 +651,7 @@ def _project_compile_options(source, args, test_filter=None):
         "debug": args.debug,
         "flag_inf": args.flag_inf,
         "test_filter": test_filter,
+        "fast": getattr(args, "fast", False),
     }
 
 
@@ -637,6 +678,7 @@ def _compile_project_source(config, source, includes, options, test_filter=None)
         debug_mode=options.get("debug", False),
         flag_inf=options.get("flag_inf", False),
         test_filter=test_filter,
+        fast=options.get("fast", False),
     )
     mods = native_modules(importer)
     if mods:
@@ -654,7 +696,7 @@ def _compile_project_source(config, source, includes, options, test_filter=None)
 def _run_project_llvm(llvm, importer, from_cache):
     require_main(llvm)
     final = dedupe_decls(patch_llvm(llvm))
-    mods = [] if from_cache else native_modules(importer)
+    mods = native_modules(importer)
     if mods:
         with tempfile.TemporaryDirectory() as td:
             libs = build_native_shared_libs(mods, output_dir=td)
@@ -727,7 +769,8 @@ def _project_main(argv):
                 final = dedupe_decls(patch_llvm(llvm))
                 build_executable(
                     final, args.exe,
-                    native=[] if from_cache else native_modules(importer),
+                    native=native_modules(importer),
+                    fast=getattr(args, "fast", False),
                 )
                 print(f"executable: {args.exe}")
             return 0
@@ -843,6 +886,11 @@ def main(argv=None):
         help="Flag non-finite float values (inf/NaN): constants error at compile time, "
         "runtime values raise a runtime error (independent of --debug)",
     )
+    parser.add_argument(
+        "--fast",
+        action="store_true",
+        help="Faster dev build: skip IR optimizer and use -O0 toolchain",
+    )
     
     args = parser.parse_args(argv)
 
@@ -911,6 +959,7 @@ def main(argv=None):
             debug_mode=args.debug,
             flag_inf=args.flag_inf,
             test_filter=args.test_name,
+            fast=getattr(args, "fast", False),
         )
     except Exception as e:
         if getattr(e, "printed", False):
@@ -941,7 +990,7 @@ def main(argv=None):
     if args.exe:
         require_main(llvm)
         final = dedupe_decls(patch_llvm(llvm))
-        build_executable(final, args.exe, native=native_modules(importer))
+        build_executable(final, args.exe, native=native_modules(importer), fast=getattr(args, "fast", False))
         return 0
 
     if not args.output:

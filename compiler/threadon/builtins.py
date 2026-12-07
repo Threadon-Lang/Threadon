@@ -4,6 +4,7 @@ BUILTIN_SIGS = {
     "len": ([("coll", "poly")], "Int64"),
     "dict_key": ([("dict", "poly"), ("index", "Int64")], "poly"),
     "chr": ([("code", "Int32")], "String"),
+    "type": ([("value", "poly")], "String"),
     "thread_exit": ([], "NoneType"),
     "collect": ([], "NoneType"),
 }
@@ -185,7 +186,7 @@ FLOAT_TYPES = ("Float16", "Float32", "Float64")
 
 NUMERIC_TYPES = ALL_INT_TYPES + FLOAT_TYPES
 
-PRINTABLE_TYPES = ALL_INT_TYPES + FLOAT_TYPES + ("Bool", "String", "NoneType")
+PRINTABLE_TYPES = ALL_INT_TYPES + FLOAT_TYPES + ("Bool", "String", "NoneType", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString")
 CONVERTIBLE_TO_INT = FLOAT_TYPES + ALL_INT_TYPES + ("Bool", "String")
 CONVERTIBLE_TO_FLOAT = ALL_INT_TYPES + FLOAT_TYPES + ("String",)
 CONVERTIBLE_TO_BOOL = ALL_INT_TYPES + FLOAT_TYPES + ("String",)

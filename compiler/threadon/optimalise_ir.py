@@ -7,13 +7,14 @@ from .to_high_ir import IRBlock, IRInstr, IRPhi, SSAValue
 class IROptimizer:
 
 
-    def __init__(self, inline_threshold=30, unroll_factor=4, debug_mode=False):
+    def __init__(self, inline_threshold=30, unroll_factor=4, debug_mode=False, fast=False):
         self.module = None
         self.func = None
         self.inline_threshold = inline_threshold
         self.unroll_factor = unroll_factor
         self._temp_counter = 0
         self.debug_mode = debug_mode
+        self.fast = fast
         self._original_sizes = {}
         self._call_ancestry = {}
 
@@ -27,6 +28,8 @@ class IROptimizer:
         }
         for func in list(module.funcs):
             self._optimize_function(func)
+        if getattr(self, 'fast', False):
+            return module
         self._inline_module(module)
         for func in list(module.funcs):
             self._optimize_function(func)
@@ -37,7 +40,7 @@ class IROptimizer:
         self._temp_counter = 0
         iteration = 0
         changed = True
-        while changed and iteration < 25:
+        while changed and iteration < (2 if getattr(self,'fast',False) else 8):
             changed = False
             func.build_cfg()
             changed |= self._sccp()

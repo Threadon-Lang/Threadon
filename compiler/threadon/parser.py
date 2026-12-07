@@ -31,7 +31,7 @@ from .nodes import *
 
 int_types = ALL_INT_TYPES
 
-VALID_PRIMITIVE_TYPES = ALL_INT_TYPES + FLOAT_TYPES + ("Bool", "String", "NoneType", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool")
+VALID_PRIMITIVE_TYPES = ALL_INT_TYPES + FLOAT_TYPES + ("Bool", "String", "NoneType", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString")
 
 # Operators that a class may overload, mapped to the method implementing them.
 # The syntax is Threadon's; the names follow Python's dunder convention.
@@ -278,7 +278,7 @@ class Parser:
         self._loop_depth = 0
     def give_error(self, msg, line_num=None, col=None):
         if line_num is None:
-            line_num = self.current_line_number or self.line_number
+            line_num = getattr(self, '_error_line', None) or self.current_line_number or self.line_number
 
         source_line = None
         if line_num is not None and 0 <= line_num - 1 < len(self.original_lines):
@@ -329,7 +329,17 @@ class Parser:
         indent, dedent, cleaned = strip_indent_tokens(raw)
         col = self.line_col(raw)
         self.current_indent_col = col
-        self.current_line_number = self.line_number
+        # Use actual physical line number (handles bracket-continued multi-line statements)
+        phys = None
+        if hasattr(self, 'lexed_line_phys') and 0 <= self.line_number - 1 < len(self.lexed_line_phys):
+            phys = self.lexed_line_phys[self.line_number - 1]
+        if cleaned:
+            self.current_line_number = cleaned[0].line
+        elif phys is not None:
+            self.current_line_number = phys
+        else:
+            self.current_line_number = self.line_number
+        self._error_line = None
         self.apply_indent(indent, dedent, col)
         self.current_line = cleaned
         self.line_number += 1
@@ -480,6 +490,8 @@ class Parser:
     def parse_line(self):
         if not self.current_line:
             return None
+        # Default error line to the statement's first token physical line
+        self._error_line = self.current_line[0].line
 
         first = self.current_line[0].type
 
@@ -516,6 +528,8 @@ class Parser:
             return self.parse_thread()
         if first == TokenType.COMPTIME:
             return self.parse_comptime()
+        if first == TokenType.PYTHON:
+            return self.parse_python_expr()
         if first == TokenType.STRUCT:
             return self.parse_struct()
         if first == TokenType.CLASS:
@@ -1237,7 +1251,7 @@ class Parser:
     def parse(self, code: str):
         self.original_lines = code.splitlines()
         try:
-            self.lexed_lines = lex_lines(code)
+            lexed = lex_lines(code)
         except SyntaxError as e:
             line_num = None
             col = None
@@ -1246,6 +1260,13 @@ class Parser:
                 line_num = int(m.group(2))
                 col = int(m.group(3))
                 self.give_error(f"Lexical error: {m.group(1)}", line_num=line_num, col=col)
+        # Support new (tokens, physical_line) format and old format
+        if lexed and isinstance(lexed[0], tuple):
+            self.lexed_lines = [t for t, _ in lexed]
+            self.lexed_line_phys = [ln for _, ln in lexed]
+        else:
+            self.lexed_lines = lexed
+            self.lexed_line_phys = list(range(1, len(lexed) + 1))
 
         if not self.module_name:
             self._auto_import_stdlib()
@@ -2249,6 +2270,48 @@ class Parser:
 
         return ComptimeStmt(name, var_type, body, return_value)
 
+    def parse_python_expr(self):
+        """Parse python expression: python { ... } or python "..." """
+        tokens = self.current_line
+
+        # Check for python { ... } or python "string"
+        if len(tokens) < 2:
+            self.give_error("Invalid python expression: expected { ... } or \"...\"")
+
+        if tokens[1].type == TokenType.LBRACE:
+            # python { ... } - skip the first { (Threadon delimiter) and find its matching }
+            brace_count = 1  # Start at 1 for the opening delimiter {
+            code_tokens = []
+            for tok in tokens[2:]:  # Skip PYTHON and first {
+                if tok.type == TokenType.LBRACE:
+                    brace_count += 1
+                elif tok.type == TokenType.RBRACE:
+                    brace_count -= 1
+                    if brace_count == 0:
+                        break
+                code_tokens.append(tok)
+            if brace_count != 0:
+                self.give_error("Unmatched '{' in python expression")
+            # Reconstruct code preserving string quotes
+            code_parts = []
+            for tok in code_tokens:
+                if tok.type == TokenType.STRING:
+                    # Escape any quotes in the string value
+                    escaped = tok.value.replace('"', '\\"')
+                    code_parts.append(f'"{escaped}"')
+                else:
+                    code_parts.append(tok.value)
+            code_text = " ".join(code_parts)
+        elif tokens[1].type == TokenType.STRING:
+            # python "string" - single string literal
+            code_text = tokens[1].value
+        else:
+            self.give_error("Invalid python expression: expected { ... } or \"...\"")
+
+        # Create a PythonExpr node - the python code will be evaluated at runtime
+        expr = PythonExpr(code_text)
+        return expr
+
     def parse_for(self):
         tokens = self.current_line
         parent_indent = self.current_indent
@@ -2788,6 +2851,35 @@ class Parser:
 
 
     def parse_expr(self, tokens):
+        # Handle python { ... } or python "..." expressions at top level
+        if len(tokens) >= 2 and tokens[0].type == TokenType.PYTHON:
+            if tokens[1].type == TokenType.LBRACE:
+                # python { ... } - skip the first { (Threadon delimiter) and find its matching }
+                brace_count = 1  # Start at 1 for the opening delimiter {
+                code_tokens = []
+                for tok in tokens[2:]:  # Skip PYTHON and first {
+                    if tok.type == TokenType.LBRACE:
+                        brace_count += 1
+                    elif tok.type == TokenType.RBRACE:
+                        brace_count -= 1
+                        if brace_count == 0:
+                            break
+                    code_tokens.append(tok)
+                # Reconstruct code preserving string quotes
+                code_parts = []
+                for tok in code_tokens:
+                    if tok.type == TokenType.STRING:
+                        escaped = tok.value.replace('"', '\\"')
+                        code_parts.append(f'"{escaped}"')
+                    else:
+                        code_parts.append(tok.value)
+                return PythonExpr(" ".join(code_parts))
+            elif tokens[1].type == TokenType.STRING:
+                # python "string"
+                return PythonExpr(tokens[1].value)
+            else:
+                self.give_error("Invalid python expression: expected { ... } or \"...\"")
+
         def find_op(ts, op_types, last=True, skip_prefix_unary=False):
             idx = None
             depth = 0
@@ -2851,6 +2943,58 @@ class Parser:
             if qualified is not None:
                 return qualified
 
+            # Combine adjacent string literals (implicit concatenation)
+            # e.g. "a" "b" "c" -> "abc"
+            if len(ts) >= 2:
+                combined = []
+                i = 0
+                while i < len(ts):
+                    if (ts[i].type == TokenType.STRING and 
+                        i + 1 < len(ts) and 
+                        ts[i + 1].type == TokenType.STRING):
+                        # Start combining adjacent strings
+                        combined_value = ts[i].value
+                        j = i + 1
+                        while j < len(ts) and ts[j].type == TokenType.STRING:
+                            combined_value += ts[j].value
+                            j += 1
+                        # Create a new combined STRING token
+                        from threadon.lexer import Token
+                        combined_tok = Token(TokenType.STRING, combined_value, ts[i].line, ts[i].col)
+                        combined.append(combined_tok)
+                        i = j
+                    else:
+                        combined.append(ts[i])
+                        i += 1
+                if len(combined) != len(ts):
+                    ts = combined
+
+            # Combine adjacent string literals (implicit concatenation)
+            # e.g. "a" "b" "c" -> "abc"
+            if len(ts) >= 2:
+                combined = []
+                i = 0
+                while i < len(ts):
+                    if (ts[i].type == TokenType.STRING and 
+                        i + 1 < len(ts) and 
+                        ts[i + 1].type == TokenType.STRING):
+                        # Start combining adjacent strings
+                        combined_value = ts[i].value
+                        j = i + 1
+                        while j < len(ts) and ts[j].type == TokenType.STRING:
+                            combined_value += ts[j].value
+                            j += 1
+                        # Create a new combined STRING token
+                        from threadon.lexer import Token
+                        combined_tok = Token(TokenType.STRING, combined_value, ts[i].line, ts[i].col)
+                        combined.append(combined_tok)
+                        i = j
+                    else:
+                        combined.append(ts[i])
+                        i += 1
+                if len(combined) != len(ts):
+                    ts = combined
+
             if not ts:
                 self.give_error("Empty expression")
             if len(ts) >= 3 and ts[0].type == TokenType.IDENT and ts[1].type == TokenType.LPAREN:
@@ -2867,7 +3011,10 @@ class Parser:
                     self.give_error("Unmatched '(' in cast")
                 inner_tokens = ts[2:-1]
                 inner_expr = self.parse_expr(inner_tokens)
-                return CastExpr(target_type, inner_expr)
+                node = CastExpr(target_type, inner_expr)
+                if tokens:
+                    node.line = tokens[0].line
+                return node
             if ts[0].type == TokenType.LPAREN:
                 depth = 0
                 inner = []
@@ -2908,6 +3055,9 @@ class Parser:
                     return LiteralExpr(tok, "Bool")
                 if tok.type == TokenType.NONE:
                     return LiteralExpr(tok, "NoneType")
+                if tok.type == TokenType.PYTHON:
+                    # Single PYTHON token is invalid (need { ... } or string)
+                    self.give_error("Invalid python expression: expected { ... } or \"...\"")
                 if tok.type == TokenType.IDENT:
                     return VarExpr(tok.value)
 
@@ -3450,6 +3600,9 @@ class Parser:
                         )
             expr.type = f"List[{first}]"
             return expr.type
+        if t == "PythonExpr":
+            # Python expressions return PyClass by default (opaque handle)
+            return "PyClass"
         if t == "DictLiteralExpr":
             if getattr(expr, "type", None) is not None:
                 return expr.type
@@ -3457,6 +3610,7 @@ class Parser:
                 return "Dict[Unknown,Unknown]"
             key_type = self.detect_expr_type(expr.keys[0])
             val_type = self.detect_expr_type(expr.values[0])
+            val_types = [val_type]
             for i in range(1, len(expr.keys)):
                 kt = self.detect_expr_type(expr.keys[i])
                 if kt != key_type:
@@ -3468,12 +3622,12 @@ class Parser:
                         )
                 vt = self.detect_expr_type(expr.values[i])
                 if vt != val_type:
-                    if not self._try_adapt_literal(
-                        expr.values[i], vt, val_type
-                    ):
-                        self.give_error(
-                            "All values of a dict must have the same type"
-                        )
+                    val_types.append(vt)
+            # If values are heterogeneous, create a union type
+            if len(set(val_types)) > 1:
+                # Create union of all value types
+                union_val_types = list(dict.fromkeys(val_types))  # preserve order, dedupe
+                val_type = "|".join(union_val_types)
             expr.type = f"Dict[{key_type},{val_type}]"
             return expr.type
         if t == "IndexExpr":
@@ -3775,7 +3929,7 @@ class Parser:
                     self.give_error("Boolean operators require Bool operands")
                 return "Bool"
 
-            if expr.op == "+" and left in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool") and right in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+            if expr.op == "+" and left in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString") and right in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
                 return "String"
 
             if expr.op in ("+", "-", "*", "/", "**", "%", "//"):
@@ -3796,8 +3950,10 @@ class Parser:
 
             self.give_error(f"Unknown operator '{expr.op}'")
         if t == "CastExpr":
+            if hasattr(expr, 'line'):
+                self._error_line = expr.line
             inner_type = self.detect_expr_type(expr.expr)
-            numeric_or_str = NUMERIC_TYPES + ("String", "Bool", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool")
+            numeric_or_str = NUMERIC_TYPES + ("String", "Bool", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString")
             if is_union_type(inner_type):
                 if not all(m in numeric_or_str for m in union_members(inner_type)):
                     self.give_error(
@@ -3805,10 +3961,11 @@ class Parser:
                     )
             elif inner_type not in numeric_or_str:
                 self.give_error(f"Cannot cast type '{inner_type}' to '{expr.target_type}'")
-            if expr.target_type not in NUMERIC_TYPES + ("Bool", "String", "PyClass", "PyFunction"):
+            if expr.target_type not in NUMERIC_TYPES + ("Bool", "String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
                 self.give_error(f"Unknown cast target type '{expr.target_type}'")
             if not is_union_type(inner_type):
                 self._try_adapt_literal(expr.expr, inner_type, expr.target_type)
+            self._error_line = None
             return expr.target_type
         if t == "MethodCallExpr":
             obj_type = self.detect_expr_type(expr.obj)
@@ -3844,8 +4001,8 @@ class Parser:
                     f"SIMD has no method '{expr.method}'. Use v[i] to access lanes"
                 )
 
-            if obj_type in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
-                # Dynamic Python handle: allow any method call, return PyClass by default.
+            if obj_type in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
+                # Dynamic Python handle: allow any method call.
                 # Arguments are type-checked normally; no static method signature required.
                 for arg_expr in expr.args:
                     self.detect_expr_type(arg_expr)
@@ -3857,9 +4014,31 @@ class Parser:
                     self.detect_expr_type(s)
                 if expr.star_kwargs is not None and not isinstance(expr.star_kwargs, list):
                     self.detect_expr_type(expr.star_kwargs)
+                
+                # Infer return type based on method name
+                if expr.method == "to_string":
+                    expr.ret_type = "PyString"
+                    return "PyString"
+                elif expr.method in ("upper", "lower", "strip", "lstrip", "rstrip", "split", "replace", "join", "format"):
+                    expr.ret_type = "PyString"
+                    return "PyString"
+                elif expr.method in ("len", "length", "size", "count"):
+                    expr.ret_type = "PyInt"
+                    return "PyInt"
+                elif expr.method in ("keys", "values", "items"):
+                    expr.ret_type = "PyList"
+                    return "PyList"
+                elif expr.method in ("get", "pop"):
+                    expr.ret_type = "PyClass"
+                    return "PyClass"
+                else:
+                    expr.ret_type = "PyClass"
+                    return "PyClass"
+
+            # Safety net: if we reach here, obj_type wasn't recognized but we should still return something
+            # This handles edge cases where obj_type is a Py* type but not in the expected tuple
+            if isinstance(obj_type, str) and obj_type.startswith("Py"):
                 expr.ret_type = "PyClass"
-                expr.func_name = None
-                expr.owner = "PyClass"
                 return "PyClass"
 
             if obj_type not in self.class_defs:
@@ -4087,6 +4266,7 @@ class Parser:
                     return_width = int(self.return_type[3:]) if self.return_type.startswith("Int") else int(self.return_type[4:])
                     if detected_width > return_width:
                         expr = CastExpr(self.return_type, expr)
+                        expr.line = getattr(self, 'current_line_number', None)
 
         return ReturnStmt(self.return_type, expr)
     def parse_break(self):
@@ -4154,6 +4334,13 @@ class Parser:
         self._coerce_union_container_literal(expr, var_type)
 
         detected = self.detect_expr_type(expr)
+
+        # Special handling: PythonExpr can adapt to Py* target types
+        if var_type in ("PyString", "PyClass", "PyDict", "PyList", "PyInt", "PyFloat", "PyBool"):
+            if detected == "PyClass" and type(expr).__name__ == "PythonExpr":
+                # Python expression can adapt to the target Py* type
+                self._set_expr_type(expr, var_type)
+                detected = var_type
 
         is_literal = (
             self._is_const_int_expr(expr) and var_type in self._INT_TYPES
@@ -4276,6 +4463,28 @@ class Parser:
             member in ALL_INT_TYPES for member in union_members(value_type)
         )
 
+    def _mark_nested_lists_for_boxing(self, expr):
+        """Recursively mark nested list literals for boxing when a dict is boxed."""
+        # Check if this is a list literal
+        if type(expr).__name__ == "ListLiteralExpr":
+            expr._box_to_py = "list"
+            return
+        # Recurse into dict values
+        if type(expr).__name__ == "DictLiteralExpr":
+            for v in expr.values:
+                self._mark_nested_lists_for_boxing(v)
+            return
+        # Recurse into other composite expressions
+        if hasattr(expr, 'args'):
+            for arg in expr.args:
+                self._mark_nested_lists_for_boxing(arg)
+        elif hasattr(expr, 'elements'):
+            for elem in expr.elements:
+                self._mark_nested_lists_for_boxing(elem)
+        elif hasattr(expr, 'values'):
+            for val in expr.values:
+                self._mark_nested_lists_for_boxing(val)
+
     def _check_assign(self, expr, value_type, target_type, what):
         """Strict compile-time check when assigning ``value_type`` to a
         ``target_type``. Returns True when the value is accepted; raises a
@@ -4287,6 +4496,31 @@ class Parser:
         py_handles = {"PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"}
         if target_type in py_handles and value_type in py_handles:
             return True
+        
+        # Allow Threadon Dict/List literals to be assigned to PyDict/PyList/PyClass
+        # These will be boxed to Python objects at runtime
+        if target_type in ("PyDict", "PyClass") and isinstance(value_type, str) and value_type.startswith("Dict["):
+            # Mark expr for boxing
+            expr._box_to_py = "dict"
+            # Also mark any nested list literals for boxing
+            self._mark_nested_lists_for_boxing(expr)
+            return True
+        if target_type in ("PyList", "PyClass") and isinstance(value_type, str) and value_type.startswith("List["):
+            expr._box_to_py = "list"
+            return True
+        
+        # Allow native numeric/bool types to be assigned to PyFloat/PyInt/PyBool
+        # These will be boxed to Python objects at runtime
+        if target_type == "PyFloat" and value_type in FLOAT_TYPES:
+            expr._box_to_py = "float"
+            return True
+        if target_type == "PyInt" and value_type in ALL_INT_TYPES:
+            expr._box_to_py = "int"
+            return True
+        if target_type == "PyBool" and value_type == "Bool":
+            expr._box_to_py = "bool"
+            return True
+        
         if (target_type in py_handles) != (value_type in py_handles):
             # One is a python handle and the other is not.
             # Allow explicit-looking boundary? No: keep strict to avoid silent misuse.
@@ -4708,6 +4942,13 @@ class Parser:
         current_type = self.lookup_var(name)
         var_type = self._lookup_declared(name) or current_type
         rhs_type = self.detect_expr_type(rhs)
+
+        # Special handling: PythonExpr can adapt to Py* target types
+        if var_type in ("PyString", "PyClass", "PyDict", "PyList", "PyInt", "PyFloat", "PyBool"):
+            if rhs_type == "PyClass" and type(rhs).__name__ == "PythonExpr":
+                # Python expression can adapt to the target Py* type
+                self._set_expr_type(rhs, var_type)
+                rhs_type = var_type
 
         if not self._is_valid_type(var_type):
             self.give_error(f"Unknown type '{var_type}'")

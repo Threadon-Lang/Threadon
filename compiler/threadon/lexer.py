@@ -39,6 +39,7 @@ class TokenType(Enum):
     THREAD = auto()
     ON = auto()
     COMPTIME = auto()
+    PYTHON = auto()
 
     COLON = auto()
     COMMA = auto()
@@ -121,6 +122,7 @@ KEYWORDS = {
     "lazyimport": TokenType.LAZYIMPORT,
     "lazyfrom": TokenType.LAZYFROM,
     "as": TokenType.AS,
+    "python": TokenType.PYTHON,
 }
 
 TYPES = {
@@ -129,7 +131,8 @@ TYPES = {
     "Float16", "Float32", "Float64",
     "Bool", "String",
     "NoneType",
-    "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool",
+    "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString",
+    "python",  # for python { ... } expressions
     "Int", "Float", "Number", "Builtin",
 }
 
@@ -145,6 +148,9 @@ class Lexer:
         self.indent_stack = [0]
         self.previous_was_newline = True
         self.pending_dedents = 0
+        self.bracket_depth = 0  # tracks ( ) [ ] { } nesting for implicit line continuation
+        self.in_string = False  # true when inside a string literal
+        self._last_token_type = None  # Track last token type for context (e.g., import/from)
 
 
     def advance(self):
@@ -156,6 +162,18 @@ class Lexer:
 
         self.pos += 1
         self.current_char = self.text[self.pos] if self.pos < len(self.text) else None
+
+    def _at_import_context(self) -> bool:
+        """Check if we're in an import/from context where 'python' should be treated as identifier."""
+        return self._last_token_type in (TokenType.IMPORT, TokenType.FROM)
+    
+    def _update_bracket_depth(self, ch: str):
+        if self.in_string:
+            return
+        if ch in "([{":
+            self.bracket_depth += 1
+        elif ch in ")]}":
+            self.bracket_depth = max(0, self.bracket_depth - 1)
 
 
     def peek(self):
@@ -186,6 +204,11 @@ class Lexer:
             self.skip_comment()
             return None
 
+        # Suppress indent/dedent when inside brackets
+        if self.bracket_depth > 0:
+            self.previous_was_newline = False
+            return None
+
         if count > self.indent_stack[-1]:
             self.indent_stack.append(count)
             self.previous_was_newline = False
@@ -206,6 +229,7 @@ class Lexer:
 
     def string(self):
         start_line, start_col = self.line, self.col
+        self.in_string = True
         self.advance()
         result = ""
 
@@ -224,15 +248,20 @@ class Lexer:
             self.advance()
 
         if self.current_char is None:
+            self.in_string = False
             raise SyntaxError(
                 f"Unterminated string literal at line {start_line}, col {start_col}"
             )
         self.advance()
-        return Token(TokenType.STRING, result, start_line, start_col)
+        self.in_string = False
+        tok = Token(TokenType.STRING, result, start_line, start_col)
+        self._last_token_type = tok.type
+        return tok
 
     def prefixed_string(self):
         prefix = self.current_char
         start_line, start_col = self.line, self.col
+        self.in_string = True
         self.advance()
         self.advance()
         result = ""
@@ -252,12 +281,15 @@ class Lexer:
             if c == '"':
                 if depth == 0:
                     self.advance()
+                    self.in_string = False
                     tok_type = (
                         TokenType.FSTRING
                         if prefix == "f"
                         else TokenType.TSTRING
                     )
-                    return Token(tok_type, result, start_line, start_col)
+                    tok = Token(tok_type, result, start_line, start_col)
+                    self._last_token_type = tok.type
+                    return tok
 
                 result += c
                 self.advance()
@@ -294,6 +326,7 @@ class Lexer:
             result += c
             self.advance()
 
+        self.in_string = False
         raise SyntaxError(
             f"Unterminated string literal at line {start_line}, col {start_col}"
         )
@@ -367,7 +400,9 @@ class Lexer:
 
             break
 
-        return Token(TokenType.NUMBER, result, start_line, start_col)
+        tok = Token(TokenType.NUMBER, result, start_line, start_col)
+        self._last_token_type = tok.type
+        return tok
 
     def identifier(self):
         start_line, start_col = self.line, self.col
@@ -379,13 +414,24 @@ class Lexer:
             result += self.current_char
             self.advance()
 
+        # "python" is a keyword only when starting a python expression (python { ... })
+        # Not when used as a module name in import/from statements
+        if result == "python" and self._at_import_context():
+            return Token(TokenType.IDENT, result, start_line, start_col)
+
         if result in KEYWORDS:
-            return Token(KEYWORDS[result], result, start_line, start_col)
+            tok = Token(KEYWORDS[result], result, start_line, start_col)
+            self._last_token_type = tok.type
+            return tok
 
         if result in TYPES:
-            return Token(TokenType.TYPE, result, start_line, start_col)
+            tok = Token(TokenType.TYPE, result, start_line, start_col)
+            self._last_token_type = tok.type
+            return tok
 
-        return Token(TokenType.IDENT, result, start_line, start_col)
+        tok = Token(TokenType.IDENT, result, start_line, start_col)
+        self._last_token_type = tok.type
+        return tok
     def next_token(self):
         while self.current_char is not None:
 
@@ -396,7 +442,11 @@ class Lexer:
             if self.current_char == "\n":
                 self.advance()
                 self.previous_was_newline = True
-                return Token(TokenType.NEWLINE, None, self.line, self.col)
+                # Only emit NEWLINE if not inside brackets
+                if self.bracket_depth == 0:
+                    return Token(TokenType.NEWLINE, None, self.line, self.col)
+                # Inside brackets: treat newline as whitespace and continue
+                continue
 
             if self.col == 1 and self.previous_was_newline:
                 indent_token = self.lex_indent()
@@ -425,32 +475,72 @@ class Lexer:
 
             if self.current_char.isdigit():
                 self.previous_was_newline = False
-                return self.number()
+                tok = self.number()
+                self._last_token_type = tok.type
+                return tok
 
             if self.current_char.isalpha() or self.current_char == "_":
                 self.previous_was_newline = False
-                return self.identifier()
+                tok = self.identifier()
+                self._last_token_type = tok.type
+                return tok
 
             if self.current_char == ".":
                 self.advance()
-                return Token(TokenType.DOT, ".", self.line, self.col)
+                tok = Token(TokenType.DOT, ".", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
 
             if self.current_char == ":":
                 self.advance()
-                return Token(TokenType.COLON, ":")
+                tok = Token(TokenType.COLON, ":", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
 
             if self.current_char == ",":
                 self.advance()
-                return Token(TokenType.COMMA, ",")
+                tok = Token(TokenType.COMMA, ",", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
 
             if self.current_char == "(":
+                self._update_bracket_depth("(")
                 self.advance()
-                return Token(TokenType.LPAREN, "(")
+                tok = Token(TokenType.LPAREN, "(", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
             if self.current_char == ")":
+                self._update_bracket_depth(")")
                 self.advance()
-                return Token(TokenType.RPAREN, ")")
+                tok = Token(TokenType.RPAREN, ")", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
 
             if self.current_char == "[":
+                self._update_bracket_depth("[")
+                self.advance()
+                tok = Token(TokenType.LBRACKET, "[", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
+            if self.current_char == "]":
+                self._update_bracket_depth("]")
+                self.advance()
+                tok = Token(TokenType.RBRACKET, "]", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
+
+            if self.current_char == "{":
+                self._update_bracket_depth("{")
+                self.advance()
+                tok = Token(TokenType.LBRACE, "{", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
+            if self.current_char == "}":
+                self._update_bracket_depth("}")
+                self.advance()
+                tok = Token(TokenType.RBRACE, "}", self.line, self.col)
+                self._last_token_type = tok.type
+                return tok
                 self.advance()
                 return Token(TokenType.LBRACKET, "[")
             if self.current_char == "]":
@@ -586,16 +676,19 @@ def lex_lines(code: str):
     tokens = lex(code)
     lines = []
     current = []
+    current_line_no = 1
 
     for tok in tokens:
         if tok.type == TokenType.NEWLINE:
-            lines.append(current)
+            lines.append((current, tok.line))
             current = []
         elif tok.type == TokenType.EOF:
             if current:
-                lines.append(current)
+                # Use first token's line as fallback
+                lines.append((current, current[0].line))
             break
         else:
             current.append(tok)
 
+    # Backward-compatible: return just token lists if caller expects old format
     return lines

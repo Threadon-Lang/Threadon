@@ -48,7 +48,7 @@ def build_kernel_ir(source, importer=None):
     return KernelIRBuilder().build_kernels(kernel_funcs)
 
 
-def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, flag_inf=False):
+def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, flag_inf=False, fast=False):
     """Compile a Threadon source string (plus its imports) to LLVM IR."""
     importer = importer or Importer()
     stray = io.StringIO()
@@ -56,6 +56,8 @@ def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, 
     try:
         with capture_diagnostics() as diagnostics, redirect_stdout(stray):
             ast = importer.load_main(source)
+            # Ensure python_native is loaded for Py* type boxing support
+            importer.ensure_python_native()
             merged = ast + [
                 node
                 for mod in importer.modules()
@@ -118,7 +120,7 @@ def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, 
             module.kernels = kernel_module
             for kernel_func in kernel_module.ir_functions():
                 module.add_func(kernel_func)
-            IROptimizer(inline_threshold=inline_threshold, debug_mode=debug_mode).optimize(module)
+            IROptimizer(inline_threshold=inline_threshold, debug_mode=debug_mode, fast=fast).optimize(module)
     except ThreadonDiagnostic as e:
         # abort() already rendered this through the central diagnostics.
         flush_diagnostics(diagnostics)
@@ -149,7 +151,7 @@ def compile_source(source, importer=None, inline_threshold=0, debug_mode=False, 
         raise ThreadonError(error_text(msg)) from e
 
 
-def compile_file(path, importer=None, inline_threshold=0, debug_mode=False, flag_inf=False, test_filter=None, force_test_harness=False):
+def compile_file(path, importer=None, inline_threshold=0, debug_mode=False, flag_inf=False, test_filter=None, force_test_harness=False, fast=False):
     """Compile a Threadon file (plus its imports) to LLVM IR."""
     path = Path(path)
     importer = importer or Importer()
@@ -162,5 +164,6 @@ def compile_file(path, importer=None, inline_threshold=0, debug_mode=False, flag
         importer=importer,
         inline_threshold=inline_threshold,
         debug_mode=debug_mode,
-        flag_inf=flag_inf
+        flag_inf=flag_inf,
+        fast=fast,
     )

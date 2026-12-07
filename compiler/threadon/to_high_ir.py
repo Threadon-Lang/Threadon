@@ -41,6 +41,7 @@ from .nodes import (
     ListLiteralExpr,
     LiteralExpr,
     MethodCallExpr,
+    PythonExpr,
     RefExpr,
     ReturnStmt,
     SliceExpr,
@@ -529,6 +530,8 @@ class SSABuilder:
         self.ref_vars = set()
 
         self.var_types = {}
+        self.struct_defs = {}
+        self.class_defs = {}
 
         self._if_seq = 0
 
@@ -645,6 +648,164 @@ class SSABuilder:
             if name in env:
                 return True
         return False
+
+    def _get_expr_type(self, expr):
+        """Get the type of an expression at compile time."""
+        t = type(expr).__name__
+        
+        if t == "VarExpr":
+            # Look up variable in env_stack (stores SSAValue)
+            name = expr.name
+            for scope in reversed(self.env_stack):
+                if name in scope:
+                    val = scope[name]
+                    # SSAValue has a .type attribute
+                    return getattr(val, 'type', str(val))
+            # Check global var_types
+            if name in self.var_types:
+                val = self.var_types[name]
+                return getattr(val, 'type', str(val))
+            # Check struct/class defs
+            if name in self.struct_defs:
+                return name
+            if name in self.class_defs:
+                return name
+            return "Unknown"
+        
+        if t == "LiteralExpr":
+            return expr.type
+        
+        if t == "InterpolatedStringExpr":
+            return "String"
+        
+        if t == "RefExpr":
+            return self._get_expr_type(expr.inner)
+        
+        if t == "ListLiteralExpr":
+            if getattr(expr, "type", None) is not None:
+                return expr.type
+            if not expr.elements:
+                return "List[Unknown]"
+            first = self._get_expr_type(expr.elements[0])
+            return f"List[{first}]"
+        
+        if t == "DictLiteralExpr":
+            if getattr(expr, "type", None) is not None:
+                return expr.type
+            if not expr.keys:
+                return "Dict[Unknown,Unknown]"
+            key_type = self._get_expr_type(expr.keys[0])
+            val_type = self._get_expr_type(expr.values[0])
+            return f"Dict[{key_type},{val_type}]"
+        
+        if t == "PythonExpr":
+            return "PyClass"
+        
+        if t == "IndexExpr":
+            obj_type = self._get_expr_type(expr.obj)
+            if isinstance(obj_type, str) and obj_type.startswith("List["):
+                return obj_type[5:-1]
+            if isinstance(obj_type, str) and obj_type.startswith("Dict["):
+                bracket_content = obj_type[5:-1]
+                comma_idx = None
+                depth = 0
+                for ci, ch in enumerate(bracket_content):
+                    if ch == '[':
+                        depth += 1
+                    elif ch == ']':
+                        depth -= 1
+                    elif ch == ',' and depth == 0:
+                        comma_idx = ci
+                        break
+                if comma_idx is not None:
+                    val_type = bracket_content[comma_idx + 1:].strip()
+                    return val_type
+                return bracket_content.strip()
+            if isinstance(obj_type, str) and obj_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
+                return "String"
+            return "Unknown"
+        
+        if t == "SliceExpr":
+            obj_type = self._get_expr_type(expr.obj)
+            if isinstance(obj_type, str) and obj_type.startswith("List["):
+                return obj_type
+            if isinstance(obj_type, str) and obj_type in ("String", "PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
+                return "String"
+            return "Unknown"
+        
+        if t == "FieldAccessExpr":
+            obj_type = self._get_expr_type(expr.obj)
+            # Try to get field type from struct/class defs
+            if obj_type in self.struct_defs:
+                for field in self.struct_defs[obj_type]:
+                    if field.name == expr.field:
+                        return field.var_type
+            if obj_type in self.class_defs:
+                for field in self.class_defs[obj_type]:
+                    if field.name == expr.field:
+                        return field.var_type
+            return "Unknown"
+        
+        if t == "StructInitExpr":
+            return expr.struct_name
+        
+        if t == "UnaryExpr":
+            if expr.op == "not":
+                return "Bool"
+            if expr.op in ("-", "+"):
+                return self._get_expr_type(expr.expr)
+            return "Unknown"
+        
+        if t == "BinaryExpr":
+            left = self._get_expr_type(expr.left)
+            right = self._get_expr_type(expr.right)
+            if expr.op in ("+", "-", "*", "/", "%", "//", "**"):
+                return left  # numeric ops preserve left type
+            if expr.op in ("==", "!=", "<", ">", "<=", ">="):
+                return "Bool"
+            if expr.op in ("and", "or"):
+                return left
+            return "Unknown"
+        
+        if t == "CallExpr":
+            # For builtins, get from BUILTIN_SIGS
+            if expr.func_name in BUILTIN_SIGS:
+                return BUILTIN_SIGS[expr.func_name][1]
+            # For user functions, check func_returns
+            if expr.func_name in self.func_returns:
+                return self.func_returns[expr.func_name]
+            return "Unknown"
+        
+        if t == "MethodCallExpr":
+            # Infer return type based on object type and method name
+            obj_type = self._get_expr_type(expr.obj)
+            
+            # Handle Py* types
+            if isinstance(obj_type, str) and obj_type in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
+                if expr.method == "to_string":
+                    return "PyString"
+                elif expr.method in ("upper", "lower", "strip", "lstrip", "rstrip", "split", "replace", "join", "format"):
+                    return "PyString"
+                elif expr.method in ("len", "length", "size", "count"):
+                    return "PyInt"
+                elif expr.method in ("keys", "values", "items"):
+                    return "PyList"
+                elif expr.method in ("get", "pop"):
+                    return "PyClass"
+                else:
+                    return "PyClass"
+            
+            # For user-defined classes, would need to look up method return type
+            # For now, return Unknown
+            return "Unknown"
+        
+        if t == "ClassInitExpr":
+            return expr.class_name
+        
+        if t == "CastExpr":
+            return expr.target_type
+        
+        return "Unknown"
 
     def _effective_env(self):
         """Return the variable mapping for the current block, merging all
@@ -922,6 +1083,8 @@ class SSABuilder:
                     node.name,
                     fields,
                 )
+                # Store struct definition for type lookup
+                self.struct_defs[node.name] = node.fields
 
             elif type(node).__name__ == "ClassDef":
                 fields = [
@@ -934,6 +1097,8 @@ class SSABuilder:
                     fields,
                 )
                 self.module.class_bases[node.name] = node.base
+                # Store class definition for type lookup
+                self.class_defs[node.name] = node.fields
 
         for node in ast:
             if isinstance(node, FunctionDef):
@@ -988,6 +1153,22 @@ class SSABuilder:
 
         for node in self.module_var_init_nodes:
             value = self.emit_expr(node.expr)
+
+            # Handle boxing to Py* handle types for module variables
+            target_type = node.var_type
+            if target_type in ("PyDict", "PyList", "PyFloat", "PyInt", "PyBool", "PyString"):
+                box_kind = getattr(node.expr, "_box_to_py", None)
+                expected_kind = {"PyDict": "dict", "PyList": "list", "PyFloat": "float", "PyInt": "int", "PyBool": "bool", "PyString": "string"}.get(target_type)
+                if box_kind == expected_kind:
+                    if target_type == "PyDict" and value.type.startswith("Dict["):
+                        value = self._emit_box_dict_to_pydict(node.expr)
+                    elif target_type == "PyList" and value.type.startswith("List["):
+                        value = self._emit_box_list_to_pylist(node.expr)
+                    elif target_type == "PyString" and value.type == "String":
+                        value = self._box_to_pyhandle(value, value.type, target_type)
+                    else:
+                        value = self._box_to_pyhandle(value, value.type, target_type)
+
             self.current_block.add_instr(
                 IRInstr(
                     "global_store",
@@ -1742,7 +1923,72 @@ class SSABuilder:
 
             return
 
-        rhs = self.emit_expr(node.expr)
+        # Special handling for PythonExpr with Py* target types
+        if isinstance(node.expr, PythonExpr) and node.var_type in ("PyString", "PyClass", "PyDict", "PyList", "PyInt", "PyFloat", "PyBool"):
+            # Use appropriate eval function based on target type
+            code_str = self._emit_const_string(node.expr.code)
+            
+            # Collect Py* variables in scope
+            py_vars = []
+            for var_name, var_type in self.var_types.items():
+                if var_type in ("PyDict", "PyList", "PyClass", "PyInt", "PyFloat", "PyBool", "PyString"):
+                    if self._is_local_var(var_name):
+                        py_vars.append(var_name)
+            
+            # Create count constant
+            count_val = self.new_temp("Int64")
+            self.current_block.add_instr(
+                IRInstr("const", [str(len(py_vars))], result=count_val)
+            )
+            
+            # Build call arguments: code_str, count, then pairs of (var_name, handle)
+            if node.var_type == "PyString":
+                call_args = ["python_eval_python_string_with_handles", code_str, count_val]
+            else:
+                call_args = ["python_eval_python_with_handles", code_str, count_val]
+            
+            for var_name in py_vars:
+                name_str = self._emit_const_string(var_name)
+                call_args.append(name_str)
+                var_handle = self.get_var(var_name)
+                call_args.append(var_handle)
+            
+            # Call appropriate function
+            if node.var_type == "PyString":
+                rhs = self.new_temp("PyString")
+            else:
+                rhs = self.new_temp("PyClass")
+            self.current_block.add_instr(
+                IRInstr(
+                    "call",
+                    call_args,
+                    result=rhs,
+                )
+            )
+            
+            # Box to the target type if needed (for non-PyString targets)
+            if node.var_type != "PyString" and node.var_type != "PyClass":
+                rhs = self._box_to_pyhandle(rhs, "PyClass", node.var_type)
+        else:
+            rhs = self.emit_expr(node.expr)
+
+        # Handle boxing to Py* handle types (PyDict, PyList, PyFloat, PyInt, PyBool, PyString)
+        target_type = node.var_type
+        if target_type in ("PyDict", "PyList", "PyFloat", "PyInt", "PyBool", "PyString"):
+            # Check if the expression was marked for boxing to this type
+            box_kind = getattr(node.expr, "_box_to_py", None)
+            expected_kind = {"PyDict": "dict", "PyList": "list", "PyFloat": "float", "PyInt": "int", "PyBool": "bool", "PyString": "string"}.get(target_type)
+            if box_kind == expected_kind:
+                # Box the value to the appropriate Py* handle
+                if target_type == "PyDict" and rhs.type.startswith("Dict["):
+                    rhs = self._emit_box_dict_to_pydict(node.expr)
+                elif target_type == "PyList" and rhs.type.startswith("List["):
+                    rhs = self._emit_box_list_to_pylist(node.expr)
+                elif target_type == "PyString" and rhs.type == "String":
+                    rhs = self._box_to_pyhandle(rhs, rhs.type, target_type)
+                else:
+                    # For native types (float, int, bool) -> PyFloat/PyInt/PyBool
+                    rhs = self._box_to_pyhandle(rhs, rhs.type, target_type)
 
         # Handle scalar broadcast to SIMD type
         if is_simd_type(node.var_type) and not is_simd_type(rhs.type):
@@ -1756,6 +2002,13 @@ class SSABuilder:
             rhs = self._wrap_union(rhs, node.var_type)
 
         rhs = self._copy_shared(rhs)
+
+        # Trust explicit type annotations: use declared type for type inference
+        # This ensures variables with explicit type annotations (like PyClass) 
+        # have the correct type for type inference, even if initializer type is Unknown
+        if node.var_type and rhs.type != node.var_type:
+            # Trust explicit type annotations for type inference
+            rhs.type = node.var_type
 
         if node.name in self.ref_vars:
             self._declare_ref(node.name, node.var_type, rhs)
@@ -3077,6 +3330,19 @@ class SSABuilder:
 
         return v
 
+    def _emit_const_int(self, value):
+        v = self.new_temp("Int64")
+
+        self.current_block.add_instr(
+            IRInstr(
+                "const",
+                [str(value)],
+                result=v,
+            )
+        )
+
+        return v
+
     def _interp_part_to_string(self, part):
         kind, val = part
 
@@ -3314,7 +3580,7 @@ class SSABuilder:
             return self._emit_simd_sum(obj_val, obj_type)
 
         # Dynamic Python object method call
-        if obj_type in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool"):
+        if obj_type in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
             return self._emit_pyclass_method_call(expr, obj_val)
 
         if owner != obj_type:
@@ -3404,8 +3670,20 @@ class SSABuilder:
     def _emit_pyclass_method_call(self, expr, obj_val):
         # Dynamic Python object method dispatch.
         # Calls runtime helper: __threadon_py_method_call(obj, method, argc, a0,a1,a2,a3) -> PyClass
+        # All arguments must be PyClass handles; box non-PyClass values.
         method_name = self._emit_const_string(expr.method)
-        args = [self.emit_expr(a) for a in expr.args]
+        arg_vals = [self.emit_expr(a) for a in expr.args]
+        
+        args = []
+        for arg_val in arg_vals:
+            arg_type = arg_val.type
+            if arg_type in ("PyClass", "PyFunction", "PyDict", "PyInt", "PyList", "PyFloat", "PyBool", "PyString"):
+                args.append(arg_val)
+            else:
+                # Box the value as a PyClass handle by creating a Python object
+                boxed = self._box_to_pyclass(arg_val, arg_type)
+                args.append(boxed)
+        
         # pad to 4 args with null PyClass values
         while len(args) < 4:
             nullv = self.new_temp("PyClass")
@@ -3422,6 +3700,249 @@ class SSABuilder:
                 ["__threadon_py_method_call", obj_val, method_name, argc] + args[:4],
                 result=v,
             )
+        )
+        return v
+
+    def _box_to_pyclass(self, val, typ):
+        """Convert a native Threadon value to a PyClass handle by creating a Python object."""
+        # For now, emit a call to a runtime helper that does the boxing
+        # This is a placeholder - we'll use the existing marshaling logic
+        if typ in ("Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"):
+            # Convert integer to Python int and get handle
+            helper = "__threadon_box_int"
+        elif typ in ("Float32", "Float64"):
+            helper = "__threadon_box_float"
+        elif typ == "Bool":
+            helper = "__threadon_box_bool"
+        elif typ == "String":
+            helper = "__threadon_box_pystring"
+        elif typ.startswith("List["):
+            # Box list to PyList handle first, then treat as PyClass
+            return self._emit_box_list_to_pylist_from_val(val, typ)
+        elif typ.startswith("Dict["):
+            # Box dict to PyDict handle first, then treat as PyClass
+            return self._emit_box_dict_to_pydict_from_val(val, typ)
+        else:
+            # Default: treat as already a handle
+            return val
+        
+        boxed = self.new_temp("PyClass")
+        self.current_block.add_instr(
+            IRInstr("call", [helper, val], result=boxed)
+        )
+        return boxed
+
+    def _box_to_pyhandle(self, val, typ, target_type):
+        """Convert a native Threadon value to a specific Py* handle type."""
+        # For PyFloat/PyInt/PyBool/PyString, we box the value and return the specific handle type
+        if target_type == "PyFloat" and typ in ("Float32", "Float64"):
+            helper = "__threadon_box_float"
+        elif target_type == "PyInt" and typ in ALL_INT_TYPES:
+            helper = "__threadon_box_int"
+        elif target_type == "PyBool" and typ == "Bool":
+            helper = "__threadon_box_bool"
+        elif target_type == "PyString" and typ == "String":
+            helper = "__threadon_box_pystring"
+        elif target_type == "PyList" and typ.startswith("List["):
+            return self._emit_box_list_to_pylist_from_val(val, typ)
+        elif target_type == "PyDict" and typ.startswith("Dict["):
+            return self._emit_box_dict_to_pydict_from_val(val, typ)
+        else:
+            # Fall back to generic PyClass boxing
+            return self._box_to_pyclass(val, typ)
+        
+        boxed = self.new_temp(target_type)
+        self.current_block.add_instr(
+            IRInstr("call", [helper, val], result=boxed)
+        )
+        return boxed
+
+    def _emit_box_list_to_pylist(self, expr):
+        """Emit code to convert a Threadon List literal to a PyList handle by directly building Python list."""
+        elems = [self.emit_expr(e) for e in expr.elements]
+        
+        if not elems:
+            # Empty list: create empty Python list
+            v = self.new_temp("PyList")
+            self.current_block.add_instr(
+                IRInstr("call", ["__threadon_box_empty_list"], result=v)
+            )
+            return v
+        
+        # Determine element type
+        elem_type = elems[0].type
+        
+        # Box each element to a PyClass handle first
+        boxed_elems = [self._box_to_pyhandle(e, e.type, "PyClass") for e in elems]
+        
+        # Use fixed-argument function (max 20 elements)
+        max_args = 20
+        if len(boxed_elems) > max_args:
+            raise compile_error(f"List literal too large for boxing (max {max_args} elements)")
+        
+        # Pad with null handles
+        null_handle = self.new_temp("PyClass")
+        self.current_block.add_instr(IRInstr("const", ["__threadon_null__"], result=null_handle))
+        while len(boxed_elems) < max_args:
+            boxed_elems.append(null_handle)
+        
+        # Emit element type as string constant
+        elem_type_str = self._emit_const_string(elem_type)
+        count_val = self._emit_const_int(len(boxed_elems))
+        
+        # Call helper that takes element type, count, and fixed number of handles
+        args = ["__threadon_box_list_from_handles", elem_type_str, count_val] + boxed_elems
+        v = self.new_temp("PyList")
+        self.current_block.add_instr(
+            IRInstr("call", args, result=v)
+        )
+        return v
+
+    def _emit_box_dict_to_pydict(self, expr):
+        """Emit code to convert a Threadon Dict literal to a PyDict handle by directly building Python dict."""
+        keys = [self.emit_expr(k) for k in expr.keys]
+        vals = [self.emit_expr(v) for v in expr.values]
+        
+        if not keys:
+            # Empty dict: create empty Python dict
+            v = self.new_temp("PyDict")
+            self.current_block.add_instr(
+                IRInstr("call", ["__threadon_box_empty_dict"], result=v)
+            )
+            return v
+        
+        # Determine key type (assume all keys have same type)
+        key_type = keys[0].type
+        
+        # Box each key to PyClass handle
+        boxed_keys = [self._box_to_pyhandle(k, k.type, "PyClass") for k in keys]
+        
+        # Box each value to PyClass handle (each value can have different type)
+        # Special handling for List values: use _emit_box_list_to_pylist_from_val to get proper PyList handle
+        boxed_vals = []
+        for v in vals:
+            v_type = v.type
+            if isinstance(v_type, str) and v_type.startswith("List["):
+                # For list values, use the list boxing function which properly boxes elements
+                boxed_vals.append(self._emit_box_list_to_pylist_from_val(v, v_type))
+            else:
+                boxed_vals.append(self._box_to_pyhandle(v, v_type, "PyClass"))
+        
+        # Interleave keys and values: key0, val0, key1, val1, ...
+        interleaved = []
+        for bk, bv in zip(boxed_keys, boxed_vals):
+            interleaved.append(bk)
+            interleaved.append(bv)
+        
+        # Emit key type as string constant
+        key_type_str = self._emit_const_string(key_type)
+        # For val_type, we use "PyClass" since values are already boxed to PyClass handles
+        val_type_str = self._emit_const_string("PyClass")
+        count_val = self._emit_const_int(len(keys))
+        
+        if len(keys) > 10:
+            raise compile_error("Dict literal too large for boxing (max 10 pairs)")
+        
+        # Call the variadic C function
+        args = ["__threadon_box_dict_from_handles", key_type_str, val_type_str, count_val] + interleaved
+        v = self.new_temp("PyDict")
+        self.current_block.add_instr(
+            IRInstr("call", args, result=v)
+        )
+        return v
+
+    def _emit_box_list_to_pylist_from_val(self, val, typ):
+        """Convert an already-emitted List value to a PyList handle."""
+        # val is a List struct {len, cap, data}; extract components and pass to helper
+        # The List struct is {i64 len, i64 cap, i8* data}; we need len and data
+        # Use extractvalue instructions to get the components (indices 0 and 2)
+        len_val = self.new_temp("Int64")
+        self.current_block.add_instr(
+            IRInstr("extractvalue", [val, "0"], result=len_val)
+        )
+        data_val = self.new_temp("i8*")
+        self.current_block.add_instr(
+            IRInstr("extractvalue", [val, "2"], result=data_val)
+        )
+        
+        boxed = self.new_temp("PyList")
+        self.current_block.add_instr(
+            IRInstr("call", ["__threadon_box_list_from_struct", len_val, data_val], result=boxed)
+        )
+        return boxed
+
+    def _emit_box_dict_to_pydict_from_val(self, val, typ):
+        """Convert an already-emitted Dict value to a PyDict handle."""
+        # val is a Dict struct {len, keys, values}; extract components
+        len_val = self.new_temp("Int64")
+        self.current_block.add_instr(
+            IRInstr("extractvalue", [val, "0"], result=len_val)
+        )
+        keys_val = self.new_temp("i8**")
+        self.current_block.add_instr(
+            IRInstr("extractvalue", [val, "1"], result=keys_val)
+        )
+        values_val = self.new_temp("i8**")
+        self.current_block.add_instr(
+            IRInstr("extractvalue", [val, "2"], result=values_val)
+        )
+        
+        boxed = self.new_temp("PyDict")
+        self.current_block.add_instr(
+            IRInstr("call", ["__threadon_box_dict_from_struct", len_val, keys_val, values_val], result=boxed)
+        )
+        return boxed
+
+    def _emit_box_dict_to_pydict(self, expr):
+        """Emit code to convert a Threadon Dict literal to a PyDict handle by directly building Python dict."""
+        keys = [self.emit_expr(k) for k in expr.keys]
+        vals = [self.emit_expr(v) for v in expr.values]
+        
+        if not keys:
+            # Empty dict: create empty Python dict
+            v = self.new_temp("PyDict")
+            self.current_block.add_instr(
+                IRInstr("call", ["__threadon_box_empty_dict"], result=v)
+            )
+            return v
+        
+        # Determine key type (assume all keys have same type)
+        key_type = keys[0].type
+        
+        # Box each key to PyClass handle
+        boxed_keys = [self._box_to_pyhandle(k, k.type, "PyClass") for k in keys]
+        
+        # Box each value to PyClass handle (each value can have different type)
+        # Special handling for List values: use _emit_box_list_to_pylist_from_val to get proper PyList handle
+        boxed_vals = []
+        for v in vals:
+            v_type = v.type
+            if isinstance(v_type, str) and v_type.startswith("List["):
+                # For list values, use the list boxing function which properly boxes elements
+                boxed_vals.append(self._emit_box_list_to_pylist_from_val(v, v_type))
+            else:
+                boxed_vals.append(self._box_to_pyhandle(v, v_type, "PyClass"))
+        
+        # Interleave keys and values: key0, val0, key1, val1, ...
+        interleaved = []
+        for bk, bv in zip(boxed_keys, boxed_vals):
+            interleaved.append(bk)
+            interleaved.append(bv)
+        
+        # Emit key type as string constant
+        key_type_str = self._emit_const_string(key_type)
+        # For val_type, we use "PyClass" since values are already boxed to PyClass handles
+        val_type_str = self._emit_const_string("PyClass")
+        count_val = self._emit_const_int(len(keys))
+        
+        if len(keys) > 10:
+            raise compile_error("Dict literal too large for boxing (max 10 pairs)")
+        
+        # Call the variadic C function
+        args = ["__threadon_box_dict_from_handles", key_type_str, val_type_str, count_val] + interleaved
+        v = self.new_temp("PyDict")
+        self.current_block.add_instr(
+            IRInstr("call", args, result=v)
         )
         return v
 
@@ -3825,6 +4346,21 @@ class SSABuilder:
             return v
 
         if isinstance(expr, CallExpr):
+            # Special case for type() - it's a compile-time function
+            if expr.func_name == "type" and len(expr.args) == 1:
+                # Get the type of the argument expression
+                arg_type = self._get_expr_type(expr.args[0])
+                # Return the type name as a string constant
+                v = self.new_temp("String")
+                self.current_block.add_instr(
+                    IRInstr(
+                        "const",
+                        [f'"{arg_type}"'],
+                        result=v,
+                    )
+                )
+                return v
+
             args = [
                 self.emit_expr(a)
                 for a in expr.args
@@ -3952,6 +4488,10 @@ class SSABuilder:
             return self._emit_class_init(expr)
 
         if isinstance(expr, ListLiteralExpr):
+            # Check if this literal needs to be boxed to a PyList handle
+            if getattr(expr, "_box_to_py", None) == "list":
+                return self._emit_box_list_to_pylist(expr)
+            
             elems = [
                 self.emit_expr(e)
                 for e in expr.elements
@@ -4037,7 +4577,55 @@ class SSABuilder:
 
             return v
 
+        if isinstance(expr, PythonExpr):
+            # Python expression: evaluate at runtime with variable injection
+            # We need to collect all Py* variables in scope that are already defined
+            py_vars = []
+            for var_name, var_type in self.var_types.items():
+                if var_type in ("PyDict", "PyList", "PyClass", "PyInt", "PyFloat", "PyBool", "PyString"):
+                    # Check if variable is already defined (in env_stack)
+                    if self._is_local_var(var_name):
+                        py_vars.append(var_name)
+            
+            # Create a string constant for the python code
+            code_str = self._emit_const_string(expr.code)
+            # Create count constant
+            count_val = self.new_temp("Int64")
+            self.current_block.add_instr(
+                IRInstr("const", [str(len(py_vars))], result=count_val)
+            )
+            
+            # Build the call arguments: code_str, count, then pairs of (var_name, handle)
+            if getattr(expr, "type", None) == "PyString":
+                call_args = ["python_eval_python_string_with_handles", code_str, count_val]
+            else:
+                call_args = ["python_eval_python_with_handles", code_str, count_val]
+            for var_name in py_vars:
+                # Emit string constant for variable name
+                name_str = self._emit_const_string(var_name)
+                call_args.append(name_str)
+                # Variable handle
+                var_handle = self.get_var(var_name)
+                call_args.append(var_handle)
+            
+            if getattr(expr, "type", None) == "PyString":
+                v = self.new_temp("PyString")
+            else:
+                v = self.new_temp("PyClass")
+            self.current_block.add_instr(
+                IRInstr(
+                    "call",
+                    call_args,
+                    result=v,
+                )
+            )
+            return v
+
         if isinstance(expr, DictLiteralExpr):
+            # Check if this literal needs to be boxed to a PyDict handle
+            if getattr(expr, "_box_to_py", None) == "dict":
+                return self._emit_box_dict_to_pydict(expr)
+            
             keys_vals = []
             for k in expr.keys:
                 keys_vals.append(self.emit_expr(k))

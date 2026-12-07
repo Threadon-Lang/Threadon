@@ -182,6 +182,10 @@ class DictLiteralExpr(Expr):
     values: list
 
 @dataclass
+class PythonExpr(Expr):
+    code: str
+
+@dataclass
 class IndexExpr(Expr):
     obj: Expr
     index: Expr
