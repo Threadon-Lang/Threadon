@@ -314,7 +314,13 @@ STDLIB_MODULES = sorted(
 def test_every_shipped_puredef_stays_pure(module):
     importer = Importer()
     mod = importer.load(module)
+    dep_pure = set()
+    for loaded in getattr(importer, "cache", {}).values():
+        for node in (loaded.ast or []):
+            if type(node).__name__ == "FunctionDef" and getattr(node, "pure", False):
+                dep_pure.add(node.name)
     assert_pure_ok(
         mod.ast or [],
         native_functions=set(mod.func_sigs) if mod.is_native else set(),
+        pure_functions=dep_pure,
     )

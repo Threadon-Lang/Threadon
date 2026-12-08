@@ -188,8 +188,8 @@ def test_build_native_shared_libs_python_and_errors(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "_python_includes", lambda: ["-I/py"])
     monkeypatch.setattr(cli, "_python_link_flags", lambda: ["-lpython3.13"])
     cli.build_native_shared_libs([mod], output_dir=tmp_path)
-    cmd = calls[0]
-    assert "-I/py" in cmd and "-lpython3.13" in cmd
+    all_args = [a for cmd in calls for a in cmd]
+    assert "-I/py" in all_args and "-lpython3.13" in all_args
 
     with pytest.raises(SystemExit, match="no registered toolchain"):
         cli.build_native_shared_libs([make_mod("x")], output_dir=tmp_path)

@@ -338,15 +338,17 @@ def main() -> Int32
 
 def test_stdlib_helpers():
     source = """
+from math import abs, max_int, min_int, clamp_int, is_even, is_odd
+
 def add(a: Int32, b: Int32) -> Int32
     return a + b
 
 def main() -> Int32
     print(abs(-7))
-    print(max(3, 9))
-    print(min(2, 8))
-    print(clamp(150, 0, 100))
-    print(clamp(-5, 0, 100))
+    print(max_int(3, 9))
+    print(min_int(2, 8))
+    print(clamp_int(150, 0, 100))
+    print(clamp_int(-5, 0, 100))
     print(is_even(4))
     print(is_even(5))
     print(is_odd(7))
@@ -2156,6 +2158,7 @@ def main() -> Int32
 def test_puredef_compiles_and_runs():
     result = compile_stdlib_run(
         """
+from math import abs
 puredef absolute(x: Int32) -> Int32
     return abs(x)
 puredef sum_abs(a: Int32, b: Int32) -> Int32
@@ -2332,8 +2335,9 @@ def test_puredef_can_call_every_std_and_math_helper():
     result = compile_stdlib_run(
         """
 import math
+from math import abs, max_int, min_int, clamp_int, is_even, is_odd
 puredef std_helpers(x: Int32) -> Int32
-    return abs(x) + max(x, 1) + min(x, 10) + clamp(x, 0, 5) + Int32(is_even(x)) + Int32(is_odd(x))
+    return abs(x) + max_int(x, 1) + min_int(x, 10) + clamp_int(x, 0, 5) + Int32(is_even(x)) + Int32(is_odd(x))
 puredef math_helpers(x: Int32) -> Int64
     return Int64(math.abs(x)) + Int64(math.iabs(x)) + Int64(math.pow_int(2, 3)) + math.factorial(5) + Int64(math.gcd(12, 8)) + math.lcm(3, 4) + Int64(math.sign(x)) + Int64(math.is_prime(7)) + Int64(math.integer_sqrt(20)) + math.trunc_f(3.9) + math.floor_f(-1.2) + math.ceil_f(1.2) + math.round_f(2.5) + Int64(math.sqrt_f(9.0)) + Int64(math.hypot_f(3.0, 4.0)) + Int64(math.pi()) + Int64(math.e()) + Int64(math.to_radians(180.0)) + Int64(math.to_degrees(3.141592653589793)) + Int64(math.clamp_f(5.0, 0.0, 3.0)) + Int64(math.lerp_f(0.0, 10.0, 0.5))
 def main() -> Int32

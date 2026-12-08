@@ -498,6 +498,10 @@ class Importer:
         self.search_paths = [Path(p) for p in (search_paths or [])]
         if STDLIB_DIR.is_dir():
             self.search_paths.append(STDLIB_DIR)
+        # Add build stdlib directory for native modules (python_native, etc.)
+        build_stdlib = Path(__file__).resolve().parents[2] / "build" / "lib" / "stdlib"
+        if build_stdlib.is_dir() and build_stdlib not in self.search_paths:
+            self.search_paths.append(build_stdlib)
         self.cache = {}
         self._loading = []
 
@@ -1135,13 +1139,13 @@ class Importer:
                 if bridge_cpp is None:
                     raise ImporterError("python_bridge.cpp missing")
 
-                module.extra_sources = [bridge_cpp] + [str(manifest_dir / s) for s in man.extra_sources]
+                module.extra_sources = [bridge_cpp] + [manifest_dir / s for s in man.extra_sources]
             else:
                 # Auto-imported packages use python_native's bridge functions
-                module.extra_sources = [str(manifest_dir / s) for s in man.extra_sources]
+                module.extra_sources = [manifest_dir / s for s in man.extra_sources]
 
         else:
-            module.extra_sources = [str(manifest_dir / s) for s in man.extra_sources]
+            module.extra_sources = [manifest_dir / s for s in man.extra_sources]
 
         for export_name, ret, args in man.exports:
             module.func_exports.add(export_name)

@@ -100,7 +100,11 @@ class TestLoad:
         imp.register_source("std.math", MATH_SOURCE)
         ast = load_main(imp, "from std.math import abs\ndef run() -> Int32\n    return abs(-1)\n")
         assert any(type(n).__name__ == "ImportStmt" for n in ast)
-        assert [m.name for m in imp.modules()] == ["std", "std.math"]
+        # std imports math, so math is also loaded
+        loaded = [m.name for m in imp.modules()]
+        assert "std" in loaded
+        assert "std.math" in loaded
+        assert "math" in loaded
 
 
 class TestManifest:

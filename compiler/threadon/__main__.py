@@ -472,6 +472,9 @@ def discover_test_files(targets, cwd, include_paths):
         if path.is_file():
             files.setdefault(str(path.resolve()), path)
         elif path.is_dir():
+            # Skip build directory (compiled output, not source)
+            if "build" in path.parts:
+                return
             for sub in sorted(path.rglob("test.th")):
                 if _is_skipped_dir(sub, path):
                     continue

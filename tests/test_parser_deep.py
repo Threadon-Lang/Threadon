@@ -252,7 +252,7 @@ def test_for_statement_error_paths():
                "    for x in xs:\n        print(x)\n    return 0\n",
                "cannot reuse it as 'Int32'")
     parse_fail("def f() -> Int32\n    for x in range(1,2:\n"
-               "        print(x)\n    return 0\n", "Unmatched '(' in range() call")
+               "        print(x)\n    return 0\n", "Expected ':' after the iterable")
     parse_fail("def f() -> Int32\n    for x in range(1,2,3,4):\n"
                "        print(x)\n    return 0\n", "range() expects 1 to 3 arguments")
 
@@ -262,7 +262,7 @@ def test_for_statement_error_paths():
 def test_interpolated_string_escape_and_nested_braces():
     p = new_parser()
     tokens = lex_lines('f"a\\zb{ {1:2} }c"')
-    result = p.parse_interpolated_string(tokens[0][0])
+    result = p.parse_interpolated_string(tokens[0][0][0])
     assert result.parts[0] == ("lit", "azb")
     assert any(kind == "expr" for kind, _ in result.parts)
 
@@ -288,50 +288,50 @@ def test_interpolated_string_error_paths():
 
 def test_field_access_chain_and_unmatched_calls():
     p = new_parser(modules={"lib": LIB_SOURCE})
-    assert isinstance(p.parse_expr(lex_lines("a.b.c")[0]), FieldAccessExpr)
+    assert isinstance(p.parse_expr(lex_lines("a.b.c")[0][0]), FieldAccessExpr)
     p.module_aliases["lib"] = "lib"
-    fails(p.parse_expr, lex_lines("lib.double(1")[0],
+    fails(p.parse_expr, lex_lines("lib.double(1")[0][0],
           expected="Unmatched '(' in call")
-    fails(p.parse_expr, lex_lines("Int32(1")[0], expected="Unmatched '(' in cast")
+    fails(p.parse_expr, lex_lines("Int32(1")[0][0], expected="Unmatched '(' in cast")
 
 
 def test_module_alias_without_call_is_not_an_expression():
     p = new_parser()
     p.module_aliases["m"] = "m"
-    fails(p.parse_expr, lex_lines("m.x")[0], expected="Invalid expression")
+    fails(p.parse_expr, lex_lines("m.x")[0][0], expected="Invalid expression")
 
 
 def test_list_and_dict_literal_error_paths():
     p = new_parser()
-    fails(p.parse_expr, lex_lines("[")[0], expected="Unmatched '[' in list literal")
-    fails(p.parse_expr, lex_lines("[,1]")[0], expected="Empty element in list literal")
-    fails(p.parse_expr, lex_lines("{")[0], expected="Unmatched '{' in dict literal")
-    fails(p.parse_expr, lex_lines("{1 2}")[0],
+    fails(p.parse_expr, lex_lines("[")[0][0], expected="Unmatched '[' in list literal")
+    fails(p.parse_expr, lex_lines("[,1]")[0][0], expected="Empty element in list literal")
+    fails(p.parse_expr, lex_lines("{")[0][0], expected="Unmatched '{' in dict literal")
+    fails(p.parse_expr, lex_lines("{1 2}")[0][0],
           expected="Dict literal entries must be 'key: value' pairs")
-    fails(p.parse_expr, lex_lines("{:1}")[0],
+    fails(p.parse_expr, lex_lines("{:1}")[0][0],
           expected="Dict literal entry cannot have empty key or value")
 
 
 def test_dict_literal_nested_colon_uses_depth():
     p = new_parser()
-    expr = p.parse_expr(lex_lines('{"a": {"b": 1}}')[0])
+    expr = p.parse_expr(lex_lines('{"a": {"b": 1}}')[0][0])
     assert isinstance(expr, DictLiteralExpr)
 
 
 def test_postfix_error_paths():
     p = new_parser()
-    fails(p.parse_expr, lex_lines("x.m(")[0], expected="Unmatched '(' in method call")
-    fails(p.parse_expr, lex_lines("x[")[0], expected="Unmatched '[' in index expression")
-    fails(p.parse_expr, lex_lines("x[]")[0], expected="Empty index expression")
-    fails(p.parse_expr, lex_lines("x[1:2:3]")[0], expected="Slice step is not supported")
-    fails(p.parse_expr, lex_lines("x[0] y")[0],
+    fails(p.parse_expr, lex_lines("x.m(")[0][0], expected="Unmatched '(' in method call")
+    fails(p.parse_expr, lex_lines("x[")[0][0], expected="Unmatched '[' in index expression")
+    fails(p.parse_expr, lex_lines("x[]")[0][0], expected="Empty index expression")
+    fails(p.parse_expr, lex_lines("x[1:2:3]")[0][0], expected="Slice step is not supported")
+    fails(p.parse_expr, lex_lines("x[0] y")[0][0],
           expected="Unexpected tokens after index expression")
-    fails(p.parse_expr, lex_lines("x.m() y")[0],
+    fails(p.parse_expr, lex_lines("x.m() y")[0][0],
           expected="Unexpected tokens after index expression")
 
 
 def test_nested_index_depth_is_tracked():
     p = new_parser()
     p.scopes[-1]["x"] = "List[List[Int32]]"
-    expr = p.parse_expr(lex_lines("x[0][1]")[0])
+    expr = p.parse_expr(lex_lines("x[0][1]")[0][0])
     assert isinstance(expr, IndexExpr)

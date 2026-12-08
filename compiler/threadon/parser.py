@@ -529,7 +529,12 @@ class Parser:
         if first == TokenType.COMPTIME:
             return self.parse_comptime()
         if first == TokenType.PYTHON:
-            return self.parse_python_expr()
+            if len(self.current_line) > 1 and self.current_line[1].type in (TokenType.LBRACE, TokenType.STRING):
+                return self.parse_python_expr()
+            # Allow `python` to be used as a normal identifier/module name.
+            tok = self.current_line[0]
+            self.current_line[0] = Token(TokenType.IDENT, tok.value or "python", tok.line, tok.col)
+            first = TokenType.IDENT
         if first == TokenType.STRUCT:
             return self.parse_struct()
         if first == TokenType.CLASS:
@@ -671,6 +676,11 @@ class Parser:
 
     def handle_import_module(self, module_path, bound, lazy):
         self.module_aliases[bound] = module_path
+        # Also register the top-level module name for convenience
+        # so both `import python as py` and `python.set_venv()` work
+        top_level = module_path.split('.')[0]
+        if top_level not in self.module_aliases:
+            self.module_aliases[top_level] = module_path
         if not lazy:
             self._load_module(module_path)
 
@@ -745,16 +755,19 @@ class Parser:
         if len(tokens) < 2:
             self.give_error("Invalid import statement")
 
+        def _ident_like(tok):
+            return tok.type in (TokenType.IDENT, TokenType.PYTHON)
+
         i = 1
         parts = []
-        if tokens[i].type != TokenType.IDENT:
+        if not _ident_like(tokens[i]):
             self.give_error("Expected module name in import")
         parts.append(tokens[i].value)
         i += 1
 
         while i < len(tokens) and tokens[i].type == TokenType.DOT:
             i += 1
-            if i >= len(tokens) or tokens[i].type != TokenType.IDENT:
+            if i >= len(tokens) or not _ident_like(tokens[i]):
                 self.give_error("Expected module name after '.'")
             parts.append(tokens[i].value)
             i += 1
@@ -875,6 +888,9 @@ class Parser:
         if name in self.struct_import_aliases:
             return self.struct_import_aliases[name]
         if "." in name:
+            # If the qualified name is already a known struct/class, return it directly
+            if name in self.struct_defs or name in self.class_defs:
+                return name
             segments = name.split(".")
             if segments[0] in self.module_aliases:
                 qname, kind = self.resolve_qualified(segments)
@@ -1554,6 +1570,8 @@ class Parser:
                 seen_kw = True
 
             if i >= len(tokens) or tokens[i].type != TokenType.IDENT:
+                if params or seen_self or var_arg is not None or kw_arg is not None:
+                    self.give_error("Expected ')' after parameters")
                 self.give_error("Expected parameter name")
             param_name = tokens[i].value
             i += 1
@@ -2595,6 +2613,8 @@ class Parser:
                 seen_kw = True
 
             if i >= len(tokens) or tokens[i].type != TokenType.IDENT:
+                if params or var_arg is not None or kw_arg is not None:
+                    self.give_error("Expected ')' after parameters")
                 self.give_error("Expected parameter name")
             param_name = tokens[i].value
             i += 1
@@ -2832,12 +2852,14 @@ class Parser:
                 if not expr_text:
                     self.give_error("Empty interpolation in interpolated string")
 
-                tokens = [ln for ln in lex_lines(expr_text) if ln]
-
-                if not tokens:
+                lexed = [ln for ln in lex_lines(expr_text) if ln]
+                if not lexed:
                     self.give_error("Invalid interpolation in interpolated string")
-
-                parts.append(("expr", self.parse_expr(tokens[0])))
+                if isinstance(lexed[0], tuple):
+                    expr_tokens = lexed[0][0]
+                else:
+                    expr_tokens = lexed[0]
+                parts.append(("expr", self.parse_expr(expr_tokens)))
                 i = j + 1
                 continue
 
@@ -2878,7 +2900,12 @@ class Parser:
                 # python "string"
                 return PythonExpr(tokens[1].value)
             else:
-                self.give_error("Invalid python expression: expected { ... } or \"...\"")
+                # Allow `python` to be used as a normal identifier/module name.
+                tok = tokens[0]
+                tokens = [Token(TokenType.IDENT, tok.value or "python", tok.line, tok.col)] + list(tokens[1:])
+        if len(tokens) == 1 and tokens[0].type == TokenType.PYTHON:
+            tok = tokens[0]
+            tokens = [Token(TokenType.IDENT, tok.value or "python", tok.line, tok.col)]
 
         def find_op(ts, op_types, last=True, skip_prefix_unary=False):
             idx = None
@@ -2907,7 +2934,7 @@ class Parser:
             return idx
 
         def parse_qualified_call(ts):
-            if len(ts) < 5:
+            if len(ts) < 3:
                 return None
             if ts[0].type != TokenType.IDENT or ts[1].type != TokenType.DOT:
                 return None
@@ -2918,18 +2945,36 @@ class Parser:
                 parts.append(ts[i + 1].value)
                 i += 2
 
-            if i >= len(ts) or ts[i].type != TokenType.LPAREN:
-                return None
+            # If followed by '(', it's a call
+            if i < len(ts) and ts[i].type == TokenType.LPAREN:
+                qname, kind = self.resolve_qualified(parts)
 
-            qname, kind = self.resolve_qualified(parts)
+                if kind == "struct":
+                    return self.parse_struct_init(qname, ts[i + 1:-1])
 
-            if kind == "struct":
-                return self.parse_struct_init(qname, ts[i + 1:-1])
+                if kind == "class":
+                    if ts[-1].type != TokenType.RPAREN:
+                        self.give_error("Unmatched '(' in call")
+                    return self.parse_class_init(qname, ts[i + 1:-1])
 
-            if kind == "class":
                 if ts[-1].type != TokenType.RPAREN:
                     self.give_error("Unmatched '(' in call")
-                return self.parse_class_init(qname, ts[i + 1:-1])
+
+                args, star_args, star_kwargs, kwargs = self._split_call_args(ts, i + 1)
+                return CallExpr(qname, args, star_args=star_args,
+                                star_kwargs=star_kwargs, kwargs=kwargs)
+
+            # Otherwise, it's a qualified name reference (e.g., req.get)
+            # Resolve to fully qualified name and return as VarExpr
+            # If the module doesn't exist, return None to fall back to old behavior
+            try:
+                qname, kind = self.resolve_qualified(parts)
+                return VarExpr(qname)
+            except SystemExit:
+                # Module not found or other error - fall back to old behavior
+                return None
+
+        def factor(ts):
 
             if ts[-1].type != TokenType.RPAREN:
                 self.give_error("Unmatched '(' in call")
@@ -3622,12 +3667,10 @@ class Parser:
                         )
                 vt = self.detect_expr_type(expr.values[i])
                 if vt != val_type:
-                    val_types.append(vt)
-            # If values are heterogeneous, create a union type
-            if len(set(val_types)) > 1:
-                # Create union of all value types
-                union_val_types = list(dict.fromkeys(val_types))  # preserve order, dedupe
-                val_type = "|".join(union_val_types)
+                    if not self._try_adapt_literal(expr.values[i], vt, val_type):
+                        self.give_error(
+                            "All values of a dict must have the same type"
+                        )
             expr.type = f"Dict[{key_type},{val_type}]"
             return expr.type
         if t == "IndexExpr":
@@ -3757,6 +3800,11 @@ class Parser:
                 return name
 
             if name in self.func_sigs:
+                # Allow qualified names (module.function) to be used as values
+                # for native functions like req.get
+                if '.' in name:
+                    params, ret_type = self.func_sigs[name]
+                    return ret_type
                 self.give_error(f"Function '{name}' cannot be used as a value")
 
             self.give_error(f"Unknown variable or type '{name}'")
@@ -3831,7 +3879,15 @@ class Parser:
                     )
 
             for (arg_expr, (param_name, param_type, _)) in zip(expr.args, params):
-                arg_type = self.detect_expr_type(arg_expr)
+                # Special handling for PyClass parameters with dict literals:
+                # Allow mixed-type dict literals to be passed to Python functions
+                if param_type == "PyClass" and type(arg_expr).__name__ == "DictLiteralExpr":
+                    # Still run type detection to set types on nested expressions,
+                    # but don't enforce uniform value types
+                    self._detect_dict_literal_type_for_pyclass(arg_expr)
+                    arg_type = "PyClass"
+                else:
+                    arg_type = self.detect_expr_type(arg_expr)
                 if not self._is_valid_type(param_type):
                     self.give_error(f"Unknown type '{param_type}'")
                 if arg_type != param_type:
@@ -4612,6 +4668,25 @@ class Parser:
             self.give_error(
                 f"kerneldef {what} must be an integer, float, Bool, List or SIMD type, got '{t}'"
             )
+
+    def _detect_dict_literal_type_for_pyclass(self, expr):
+        """Type-check a dict literal for PyClass context.
+        Runs type detection on nested expressions but doesn't enforce uniform value types."""
+        if getattr(expr, "type", None) is not None:
+            return
+        if not expr.keys:
+            expr.type = "Dict[Unknown,Unknown]"
+            return
+        # Type-check keys
+        key_type = self.detect_expr_type(expr.keys[0])
+        for i in range(1, len(expr.keys)):
+            kt = self.detect_expr_type(expr.keys[i])
+            if kt != key_type:
+                self._try_adapt_literal(expr.keys[i], kt, key_type)
+        # Type-check values but don't enforce uniform type
+        for i in range(len(expr.values)):
+            self.detect_expr_type(expr.values[i])
+        expr.type = "PyClass"
 
     def _is_valid_type(self, t):
         if is_group(t):

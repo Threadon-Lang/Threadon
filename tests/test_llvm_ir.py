@@ -617,6 +617,24 @@ def abs(x: Int32) -> Int32
 
 def mean(a: Float32, b: Float32) -> Float32
     return (a + b) / 2.0
+
+# Stubs for stdlib compatibility
+puredef min_int(a: Int32, b: Int32) -> Int32
+    if a < b:
+        return a
+    return b
+
+puredef max_int(a: Int32, b: Int32) -> Int32
+    if a > b:
+        return a
+    return b
+
+puredef clamp_int(x: Int32, lo: Int32, hi: Int32) -> Int32
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
 """
 
 STRUCT_SOURCE = """

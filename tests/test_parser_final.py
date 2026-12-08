@@ -70,7 +70,7 @@ def tok(kind, value=None):
 
 def line(code):
     lines = lex_lines(code if code.endswith("\n") else code + "\n")
-    return lines[0]
+    return lines[0][0]
 
 
 def fails(fn, *args, expected=None, **kwargs):

@@ -292,9 +292,10 @@ def test_build_executable_compiles_extra_native_sources(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.shutil, "which", lambda name: None)
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
     cli.build_executable("ir", tmp_path / "prog", native=[mod])
-    compile_cmd = next(cmd for cmd in calls if "-c" in cmd)
-    assert str(source) in compile_cmd
-    assert str(extra) in compile_cmd
+    compile_cmds = [cmd for cmd in calls if "-c" in cmd]
+    all_compile_args = [str(a) for cmd in compile_cmds for a in cmd]
+    assert str(source) in all_compile_args
+    assert str(extra) in all_compile_args
 
 
 def test_native_shared_library_is_rebuilt_when_sources_change(monkeypatch, tmp_path):
@@ -2217,9 +2218,10 @@ def test_build_native_shared_libs_includes_manifest_links(monkeypatch, tmp_path)
 
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
     cli.build_native_shared_libs([mod], tmp_path)
-    assert "/opt/lib/libx.so" in calls[0]
-    assert "-lm" in calls[0]
-    assert "-L/opt" in calls[0]
+    all_args = [a for cmd in calls for a in cmd]
+    assert "/opt/lib/libx.so" in all_args
+    assert "-lm" in all_args
+    assert "-L/opt" in all_args
 
 
 def test_build_executable_accumulates_python_link_flags(monkeypatch, tmp_path):

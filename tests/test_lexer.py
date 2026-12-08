@@ -387,8 +387,10 @@ def test_lex_lines_groups_tokens():
 
     lines = lex_lines("a: Int32 = 1\nb: Int32 = 2")
     assert len(lines) == 2
-    assert [t.value for t in lines[0]] == ["a", ":", "Int32", "=", "1"]
-    assert [t.value for t in lines[1]] == ["b", ":", "Int32", "=", "2"]
+    tokens0, line0 = lines[0]
+    tokens1, line1 = lines[1]
+    assert [t.value for t in tokens0] == ["a", ":", "Int32", "=", "1"]
+    assert [t.value for t in tokens1] == ["b", ":", "Int32", "=", "2"]
 
 
 def test_double_left_shift_lexes_as_two_less_than():

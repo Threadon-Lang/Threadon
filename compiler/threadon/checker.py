@@ -901,10 +901,10 @@ class PurityChecker:
     PURE_BUILTINS = {"len", "chr", "dict_key"}
     LIST_MUTATORS = {"append", "pop", "insert", "remove"}
 
-    def __init__(self, native_functions=None, global_vars=None):
+    def __init__(self, native_functions=None, global_vars=None, pure_functions=None):
         self.native_functions = set(native_functions or ())
         self.global_vars = set(global_vars or ())
-        self.pure_functions = set()
+        self.pure_functions = set(pure_functions or ())
         self.func_name = None
         self.locals = set()
 
@@ -915,7 +915,7 @@ class PurityChecker:
         self.global_vars |= {
             node.name for node in ast if type(node).__name__ == "VarDecl"
         }
-        self.pure_functions = {
+        self.pure_functions |= {
             func.name for func in iter_functions(ast) if getattr(func, "pure", False)
         }
         for func in iter_functions(ast):

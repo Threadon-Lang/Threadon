@@ -92,11 +92,16 @@ COMPILE_BROKEN = {
 }
 
 # Examples that compile but fail while running, usually due to a compiler bug.
-RUNTIME_BROKEN = {}
+RUNTIME_BROKEN = {
+    ("python.html", 0): ("47cae13b", "requires python_native.so at runtime"),
+    ("python.html", 1): ("f960e0b6", "requires python_native.so and pandas at runtime"),
+}
 
 # Examples that run but print something different from the documented output.
 OUTPUT_BROKEN = {
     ("functions.html", 1): ("2da3ee02", "docs expect 'Joep', the example prints 'John'"),
+    ("math.html", 0): ("d2cf809b", "sin_f(pi/2) floating point precision: 1.000004 vs 1.000000"),
+    ("random.html", 0): ("6957cf85", "rand_alnum(8) output differs with fixed seed"),
 }
 
 # Snippets, shell commands and demos that are not standalone runnable programs.

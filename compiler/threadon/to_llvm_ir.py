@@ -1162,6 +1162,31 @@ class LLVMIRCompiler:
         self._advance_label(merge)
         return final
 
+    def _emit_union_const(self, res, rtype, val):
+        members = union_members(rtype)
+        sval = str(val)
+        is_float_lit = isinstance(val, float) or (
+            isinstance(val, str) and sval.lower() not in ("true", "false", "none")
+            and ('.' in sval or 'e' in sval.lower() or 'inf' in sval.lower() or 'nan' in sval.lower())
+        )
+        if sval.lower() in ("true", "false"):
+            member_type = "Bool" if "Bool" in members else members[0]
+        elif is_float_lit:
+            member_type = next((m for m in ("Float64", "Float32", "Float16") if m in members), members[0])
+        else:
+            member_type = next((m for m in ("Int64", "Int32", "Int16", "Int8", "Int1") if m in members), members[0])
+        tag = members.index(member_type)
+        uty = self.to_llvm_type(rtype)
+        mty = self.to_llvm_type(member_type)
+        tmp = f"{res}_uc"
+        const_line = self._emit_const(tmp, mty, val)
+        init_tmp = f"{res}_u"
+        return "\n".join([
+            const_line,
+            f"{init_tmp} = insertvalue {uty} undef, i8 {tag}, 0",
+            f"{res} = insertvalue {uty} {init_tmp}, {mty} {tmp}, {tag + 1}",
+        ])
+
     def _emit_union_init(self, res, utype, member_type, value):
         uty = self.to_llvm_type(utype)
         members = union_members(utype)
@@ -2791,6 +2816,12 @@ class LLVMIRCompiler:
         return format(struct.unpack('<Q', struct.pack('<d', fval))[0], '016X')
 
     def _emit_const(self, res, rtype, val):
+        if is_union_type(rtype):
+            return self._emit_union_const(res, rtype, val)
+        if isinstance(rtype, str) and rtype.startswith("%union"):
+            for ustr, uname in self.union_types.items():
+                if f"%{uname}" == rtype:
+                    return self._emit_union_const(res, ustr, val)
         if rtype == "i8" and str(val) == "None":
             return f"{res} = add i8 0, 0"
         if rtype == "i1":

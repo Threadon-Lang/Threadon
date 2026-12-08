@@ -636,6 +636,20 @@ class SSABuilder:
             if name in env:
                 return env[name]
 
+        # Handle qualified native function names used as values (e.g., req.get)
+        # Return a string constant representing the function
+        if name in self.func_params:
+            # This is a native function - return a string representation
+            v = self.new_temp("String")
+            self.current_block.add_instr(
+                IRInstr(
+                    "const",
+                    [f'"<PyFunction: {name}>"'],
+                    result=v,
+                )
+            )
+            return v
+
         raise compile_error(
             f"Unknown variable {name}"
         )

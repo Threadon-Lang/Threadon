@@ -42,3 +42,14 @@ puredef range(start: Int64, stop: Int64, step: Int64) -> Iterable
     if step == 0:
         d = True
     return Iterable(start, step, stop, d)
+
+from math import abs, min_int, max_int, clamp_int
+
+puredef min(a: Int32, b: Int32) -> Int32
+    return min_int(a, b)
+
+puredef max(a: Int32, b: Int32) -> Int32
+    return max_int(a, b)
+
+puredef clamp(x: Int32, lo: Int32, hi: Int32) -> Int32
+    return clamp_int(x, lo, hi)

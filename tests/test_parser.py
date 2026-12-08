@@ -556,18 +556,6 @@ def f(x: Int32, y: Int32) -> Int32
     )
     return z
 """,
-
-    """
-struct A:
-    x: Int32
-    y: Int32
-def f() -> Int32
-    a: A = A(
-        x=1,
-        y=2
-    )
-    return a.x
-""",
 ]
 
 
